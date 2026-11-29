@@ -11,6 +11,9 @@ registries:
     username: ${{secrets.DOCKERHUB_USERNAME}}
     password: ${{secrets.DOCKERHUB_TOKEN}}
 
+# Every Dependabot PR is assigned to the owner. Review requests come from
+# .github/CODEOWNERS: GitHub replaced dependabot.yml `reviewers` with code
+# owners in 2025.
 updates:
   # Keeps the SHA-pinned actions current (the comment after each SHA too).
   - package-ecosystem: github-actions
@@ -22,6 +25,7 @@ updates:
         patterns: ["*"]
     commit-message:
       prefix: chore(deps)
+    assignees: [ overcookedpanda ]
 
   - package-ecosystem: docker
     directories:
@@ -33,6 +37,7 @@ updates:
       interval: weekly
     commit-message:
       prefix: chore(deps)
+    assignees: [ overcookedpanda ]
 
   # Airflow: minor and patch releases of 2.x only. Airflow 3 changes the DAG
   # and REST APIs, so it is a migration, not a bump. When the base tag moves,
@@ -46,6 +51,7 @@ updates:
         update-types: [ "version-update:semver-major" ]
     commit-message:
       prefix: chore(deps)
+    assignees: [ overcookedpanda ]
 
   # docker-gen, forego and their libraries (shared by nginx-proxy and
   # acme-companion). Security floors above upstream's pins live here too.
@@ -58,3 +64,4 @@ updates:
         patterns: ["*"]
     commit-message:
       prefix: chore(deps)
+    assignees: [ overcookedpanda ]
