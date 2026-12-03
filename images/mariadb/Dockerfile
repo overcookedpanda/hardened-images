@@ -5,6 +5,9 @@ FROM ubuntu:26.04
 # mirror listed at https://mariadb.org/download/ (repositories tab) works.
 ARG MARIADB_SERIES=12.3
 ARG MARIADB_MIRROR=https://mirrors.accretive-networks.net/mariadb/repo
+# Fingerprint of the MariaDB release signing key. The key file is fetched
+# over HTTPS but not pinned, so the build checks it is exactly this key.
+ARG MARIADB_KEY_FINGERPRINT=177F4010FE56CA3336300305F1656F24C74CD1D8
 
 LABEL org.opencontainers.image.title="hardened-mariadb" \
       org.opencontainers.image.description="MariaDB from the official apt repo on Ubuntu 26.04, patched on every build, non-root, setuid binaries removed" \
@@ -27,6 +30,14 @@ RUN mkdir -p /etc/apt/keyrings && \
     # Import MariaDB repository key. The key is ASCII-armored, and APT on
     # 26.04 only reads armored keys from a file ending in .asc.
     curl -fsSLo /etc/apt/keyrings/mariadb-keyring.asc 'https://mariadb.org/mariadb_release_signing_key.pgp' && \
+    # Refuse the key unless it holds exactly the expected primary key.
+    export GNUPGHOME="$(mktemp -d)" && \
+    fprs="$(gpg --batch --show-keys --with-colons /etc/apt/keyrings/mariadb-keyring.asc \
+        | awk -F: '$1=="pub"{p=1;next} p&&$1=="fpr"{print $10;p=0}')" && \
+    rm -rf "$GNUPGHOME" && unset GNUPGHOME && \
+    if [ "$fprs" != "$MARIADB_KEY_FINGERPRINT" ]; then \
+        echo "MariaDB signing key fingerprint mismatch: got '$fprs'" >&2; exit 1; \
+    fi && \
     # Add the MariaDB repository for one series. Pin a series (12.3), not a
     # rolling path: mirrors drop old rolling paths without notice, and a
     # series pin never jumps a major version on you.
