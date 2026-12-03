@@ -1,6 +1,6 @@
 # hardened-mariadb
 
-MariaDB from the official MariaDB apt repository on Ubuntu 24.04, rebuilt
+MariaDB from the official MariaDB apt repository on Ubuntu 26.04, rebuilt
 nightly so Ubuntu's security fixes land without anyone touching the
 Dockerfile.
 
@@ -19,7 +19,7 @@ tracks, and `latest`.
 
 | | |
 |---|---|
-| Base | `ubuntu:24.04`, with `apt-get full-upgrade` on every build (plain `upgrade` silently holds back a fix that changes dependencies) |
+| Base | `ubuntu:26.04`, with `apt-get full-upgrade` on every build (plain `upgrade` silently holds back a fix that changes dependencies) |
 | MariaDB | the `12.3` series from the official repo, pinned to a series rather than a rolling path, which mirrors drop without notice |
 | User | runs as `mysql`, never root |
 | setuid/setgid | every setuid and setgid binary removed |
