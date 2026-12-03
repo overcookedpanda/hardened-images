@@ -60,6 +60,17 @@ RUN echo "=== Installed MariaDB version ===" && \
     mariadb --version && \
     mariadbd --version
 
+# The ubuntu:26.04 base ships /usr/bin/pebble, a Go service manager this
+# image never runs (the entrypoint starts mariadbd directly). Drop it so its
+# Go runtime can't fail the scan gate. Purge the package if dpkg owns it,
+# otherwise remove the file.
+RUN if [ -e /usr/bin/pebble ]; then \
+        pkg="$(dpkg-query -S /usr/bin/pebble 2>/dev/null | cut -d: -f1)"; \
+        if [ -n "$pkg" ]; then apt-get purge -y "$pkg" || rm -f /usr/bin/pebble; \
+        else rm -f /usr/bin/pebble; fi; \
+    fi && \
+    test ! -e /usr/bin/pebble
+
 RUN apt-get purge -y apt-transport-https curl gnupg && \
     apt-get autoremove -y && \
     apt-get clean && \
