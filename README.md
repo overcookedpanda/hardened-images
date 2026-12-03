@@ -7,7 +7,7 @@ vulnerabilities above its threshold.
 
 | Image | Drop-in for | What's different |
 |---|---|---|
-| [hardened-mariadb](images/mariadb/README.md) | `mariadb` | Ubuntu 24.04 + official MariaDB repo, fully upgraded every build, non-root, no setuid binaries |
+| [hardened-mariadb](images/mariadb/README.md) | `mariadb` | Ubuntu 26.04 + official MariaDB repo, fully upgraded every build, non-root, no setuid binaries |
 | [hardened-nginx-proxy](images/nginx-proxy/README.md) | `nginxproxy/nginx-proxy:1.11.6-alpine` | On the Docker Hardened Image for nginx; no bash, openssl, apk or curl; docker-gen and forego built from source with current Go; HTTP/2 setting honoured; OCSP stapling opt-in |
 | [hardened-acme-companion](images/acme-companion/README.md) | `nginxproxy/acme-companion:2.8.2` | Trimmed package set, acme.sh from a checksum-verified tarball, docker-gen built from source; tested end to end against Let's Encrypt's Pebble CA |
 | [hardened-airflow](images/airflow/README.md) | `apache/airflow:slim-2.11.2-python3.11` | Debian fully upgraded every build; no sudo, setuid binaries, docker CLI, uv or SQL Server driver; Postgres and StatsD support; a constraints file for derived images that keeps the security fixes |
