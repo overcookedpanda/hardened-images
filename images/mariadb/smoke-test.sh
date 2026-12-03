@@ -86,7 +86,12 @@ docker stop -t 10 "$NAME" >/dev/null
 took=$(( $(date +%s) - start ))
 echo "docker stop took ${took}s"
 (( took < 9 )) || { echo "::error::SIGTERM not handled (stop took ${took}s)"; exit 1; }
-docker logs "$NAME" 2>&1 | grep -qiE 'shutdown complete' \
+# Read the log into a variable before grepping: with pipefail, grep -q exits
+# at its first match and docker logs can die of SIGPIPE, failing the check.
+# Look only after the last "ready for connections" so the shutdown that ends
+# first-run setup doesn't count.
+LOGS="$(docker logs "$NAME" 2>&1)"
+grep -qiE 'shutdown complete' <<< "${LOGS##*ready for connections}" \
   || { echo "::error::no clean shutdown in the log"; exit 1; }
 docker rm -f "$NAME" >/dev/null
 
@@ -127,7 +132,8 @@ expect_failed_exit() {
 expect_failed_exit "setup with a failing init script did not fail"
 docker start "$NAME" >/dev/null
 expect_failed_exit "container started after a failed setup"
-docker logs "$NAME" 2>&1 | grep -q 'earlier initialization of /var/lib/mysql did not finish' \
+LOGS="$(docker logs "$NAME" 2>&1)"
+grep -q 'earlier initialization of /var/lib/mysql did not finish' <<< "$LOGS" \
   || { echo "::error::restart after a failed setup did not refuse with the expected message"; exit 1; }
 
 echo "MariaDB smoke test passed."
