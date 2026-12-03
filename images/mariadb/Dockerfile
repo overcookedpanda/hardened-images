@@ -1,4 +1,4 @@
-# Use Ubuntu 24.04 LTS (Noble)
+# Use Ubuntu 26.04 LTS (Resolute)
 FROM ubuntu:26.04
 
 # Which MariaDB series to track, and which mirror to install it from. Any
@@ -7,12 +7,14 @@ ARG MARIADB_SERIES=12.3
 ARG MARIADB_MIRROR=https://mirrors.accretive-networks.net/mariadb/repo
 
 LABEL org.opencontainers.image.title="hardened-mariadb" \
-      org.opencontainers.image.description="MariaDB from the official apt repo on Ubuntu 24.04, patched on every build, non-root, setuid binaries removed" \
+      org.opencontainers.image.description="MariaDB from the official apt repo on Ubuntu 26.04, patched on every build, non-root, setuid binaries removed" \
       org.opencontainers.image.source="https://github.com/overcookedpanda/hardened-images" \
       org.opencontainers.image.licenses="GPL-2.0-only"
 
-# Security: Create non-root user first
-RUN groupadd -r mysql && useradd -r -g mysql mysql
+# Security: Create non-root user first. Pin uid/gid 999: existing data
+# volumes and tmpfs mounts (see README) are owned by 999, and a new base image
+# can shift the next free system id. The build fails loudly if 999 is taken.
+RUN groupadd -r -g 999 mysql && useradd -r -u 999 -g mysql mysql
 
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
@@ -22,14 +24,18 @@ RUN apt-get update && \
         gnupg
 
 RUN mkdir -p /etc/apt/keyrings && \
-    # Import MariaDB repository key
-    curl -o /etc/apt/keyrings/mariadb-keyring.pgp 'https://mariadb.org/mariadb_release_signing_key.pgp' && \
+    # Import MariaDB repository key. The key is ASCII-armored, and APT on
+    # 26.04 only reads armored keys from a file ending in .asc.
+    curl -fsSLo /etc/apt/keyrings/mariadb-keyring.asc 'https://mariadb.org/mariadb_release_signing_key.pgp' && \
     # Add the MariaDB repository for one series. Pin a series (12.3), not a
     # rolling path: mirrors drop old rolling paths without notice, and a
     # series pin never jumps a major version on you.
     echo "# MariaDB ${MARIADB_SERIES} repository list - created $(date -u +'%Y-%m-%d %H:%M') UTC" > /etc/apt/sources.list.d/mariadb.list && \
     echo "# https://mariadb.org/download/" >> /etc/apt/sources.list.d/mariadb.list && \
-    echo "deb [signed-by=/etc/apt/keyrings/mariadb-keyring.pgp] ${MARIADB_MIRROR}/${MARIADB_SERIES}/ubuntu noble main" >> /etc/apt/sources.list.d/mariadb.list && \
+    # Take the release codename from the base image so the repo always
+    # matches it (installing noble packages on resolute would mismatch libs).
+    . /etc/os-release && \
+    echo "deb [signed-by=/etc/apt/keyrings/mariadb-keyring.asc] ${MARIADB_MIRROR}/${MARIADB_SERIES}/ubuntu ${VERSION_CODENAME} main" >> /etc/apt/sources.list.d/mariadb.list && \
     # Update package lists with new repository
     apt-get update && \
     # Security: apply available patches to the Ubuntu base packages. Without

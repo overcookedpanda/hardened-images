@@ -78,6 +78,8 @@ fi
 PID1_UID="$(docker exec "$NAME" sh -c "awk '/^Uid:/{print \$2}' /proc/1/status")"
 MYSQL_UID="$(docker exec "$NAME" id -u mysql)"
 [[ "$PID1_UID" == "$MYSQL_UID" ]] || { echo "::error::PID 1 runs as uid $PID1_UID, expected mysql ($MYSQL_UID)"; exit 1; }
+# The README promises uid 999; existing volumes depend on it.
+[[ "$MYSQL_UID" == 999 ]] || { echo "::error::mysql is uid $MYSQL_UID, expected 999"; exit 1; }
 
 start=$(date +%s)
 docker stop -t 10 "$NAME" >/dev/null
