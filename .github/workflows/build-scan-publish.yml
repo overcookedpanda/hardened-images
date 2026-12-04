@@ -263,14 +263,92 @@ jobs:
           severity: 'CRITICAL,HIGH,MEDIUM,LOW'
           exit-code: '0'
 
+      # Tables for the run summary: what blocks the gate, what the trivyignore
+      # file accepts, what has no fix yet and what is fixable below the gate.
+      # Uses the same DB, ignore file and gate severities as the gate below,
+      # and never fails: the gate decides pass or fail.
       - name: Publish Trivy report to the run summary
         if: always()
         shell: bash
         env:
           NAME: ${{ inputs.image-name }}
+          OS_SEV: ${{ inputs.gate-os-severity }}
+          LIB_SEV: ${{ inputs.gate-library-severity }}
+          IGNOREFILE: ${{ inputs.trivyignore }}
         run: |
+          set -uo pipefail
+          out="$GITHUB_STEP_SUMMARY"
+          printf '### Trivy scan: `%s`\n\n' "$NAME" >> "$out"
+          if [[ ! -f trivy.txt ]] || ! command -v trivy >/dev/null; then
+            echo "No report: the scan did not run." >> "$out"
+            exit 0
+          fi
+          ignore=()
+          [[ -n "$IGNOREFILE" && -f "$IGNOREFILE" ]] && ignore=(--ignorefile "$IGNOREFILE")
+          if trivy image --quiet --scanners vuln --format json --show-suppressed \
+              --cache-dir "$TRIVY_CACHE" --skip-db-update --skip-java-db-update \
+              ${ignore[@]+"${ignore[@]}"} --output trivy.json "$CANDIDATE"; then
+            jq -r --arg os "$OS_SEV" --arg lib "$LIB_SEV" -f /dev/stdin trivy.json >> "$out" <<'JQ' \
+              || echo "Could not read the JSON report; the full report is below." >> "$out"
+          def esc: tostring | gsub("\\|"; "\\|") | gsub("\n"; " ");
+          def sevrank: {"CRITICAL":0,"HIGH":1,"MEDIUM":2,"LOW":3,"UNKNOWN":4}[.] // 5;
+          def sevs($s): $s | split(",") | map(select(. != ""));
+          def kind: if .Class == "os-pkgs" then "OS" else (.Type // "library") end;
+          def gated: (if .Class == "os-pkgs" then sevs($os) else sevs($lib) end) as $g
+            | (.Severity as $s | $g | index($s)) != null;
+          def fixable: (.FixedVersion // "") != "";
+          def link: "[\(.VulnerabilityID)](\(.PrimaryURL // ("https://avd.aquasec.com/nvd/" + (.VulnerabilityID | ascii_downcase))))";
+          # One row per CVE, version pair and package type, with the packages it hits joined.
+          def rows($l): $l
+            | group_by([.VulnerabilityID, .InstalledVersion, (.FixedVersion // ""), kind])
+            | map(.[0] + {Pkgs: (map(.PkgName) | unique | join(", "))})
+            | sort_by([(.Severity | sevrank), .VulnerabilityID]);
+          [.Results[]? | {Class, Type} as $r | .Vulnerabilities[]? + $r] as $v
+          | [.Results[]? | {Class, Type} as $r | .ExperimentalModifiedFindings[]?
+              | select(.Type == "vulnerability") | .Finding + $r] as $acc
+          | ($v | map(select(fixable and gated))) as $block
+          | ($v | map(select(fixable | not))) as $nofix
+          | ($v | map(select(fixable and (gated | not)))) as $below
+          | "Gate: fails on fixable OS findings at \(if $os == "" then "no severity" else $os end) and fixable library findings at \(if $lib == "" then "no severity" else $lib end), unless the trivyignore file accepts them.",
+            "",
+            "| Blocking the gate | Accepted in trivyignore | No fix yet | Fixable, below the gate |",
+            "|---|---|---|---|",
+            "| \(rows($block) | length) | \(rows($acc) | length) | \(rows($nofix) | length) | \(rows($below) | length) |",
+            "",
+            (if ($block | length) > 0 then
+              "#### Blocking the gate", "",
+              "| CVE | Severity | Type | Packages | Installed | Fixed in | Title |",
+              "|---|---|---|---|---|---|---|",
+              (rows($block)[] | "| \(link) | \(.Severity) | \(kind) | \(.Pkgs | esc) | \(.InstalledVersion | esc) | \(.FixedVersion | esc) | \(.Title // "" | esc) |"),
+              ""
+            else "No findings block the gate.", "" end),
+            (if ($acc | length) > 0 then
+              "#### Accepted in trivyignore", "",
+              "Reasons and expiry dates are in the trivyignore file.", "",
+              "| CVE | Severity | Type | Packages | Installed | Fixed in |",
+              "|---|---|---|---|---|---|",
+              (rows($acc)[] | "| \(link) | \(.Severity) | \(kind) | \(.Pkgs | esc) | \(.InstalledVersion | esc) | \(.FixedVersion // "none" | esc) |"),
+              ""
+            else empty end),
+            (if ($nofix | length) > 0 then
+              "<details><summary>No fix available yet (\(rows($nofix) | length))</summary>", "",
+              "| CVE | Severity | Type | Packages | Installed | Status |",
+              "|---|---|---|---|---|---|",
+              (rows($nofix)[] | "| \(link) | \(.Severity) | \(kind) | \(.Pkgs | esc) | \(.InstalledVersion | esc) | \(.Status // "affected" | esc) |"),
+              "", "</details>", ""
+            else empty end),
+            (if ($below | length) > 0 then
+              "<details><summary>Fixable, below the gate (\(rows($below) | length))</summary>", "",
+              "| CVE | Severity | Type | Packages | Installed | Fixed in |",
+              "|---|---|---|---|---|---|",
+              (rows($below)[] | "| \(link) | \(.Severity) | \(kind) | \(.Pkgs | esc) | \(.InstalledVersion | esc) | \(.FixedVersion | esc) |"),
+              "", "</details>", ""
+            else empty end)
+          JQ
+          else
+            echo "Could not produce the JSON report; the full report is below." >> "$out"
+          fi
           {
-            echo "### Trivy scan: \`${NAME}\`"
             echo ""
             if [[ -s trivy.txt ]]; then
               echo "<details><summary>Full report</summary>"
@@ -279,12 +357,11 @@ jobs:
               cat trivy.txt
               echo '```'
               echo "</details>"
-            elif [[ -f trivy.txt ]]; then
-              echo "No vulnerabilities detected at any severity."
             else
-              echo "No report: the scan did not run."
+              echo "No vulnerabilities detected at any severity."
             fi
-          } >> "$GITHUB_STEP_SUMMARY"
+          } >> "$out"
+          exit 0
 
       # An artifact rather than a SARIF upload: on a private repository Code
       # Scanning needs GitHub Advanced Security, and upload-sarif fails hard
