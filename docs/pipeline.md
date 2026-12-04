@@ -73,11 +73,11 @@ concrete reason to pull. Its colour follows the highest resolved severity.
   it meaning "the build of that commit".
 - `latest` and any `extra-tags` move on every publish.
 
-## Pruning, and the two traps in it
+## Pruning, and the three traps in it
 
 On GHCR, the workflow prunes untagged versions (leftovers from retagging)
 down to `keep-untagged`, then all versions down to `keep-versions`. Both keep
-the newest N, and the image just pushed is the newest. Two traps in
+the newest N, and the image just pushed is the newest. Three traps in
 `actions/delete-package-versions`:
 
 - The packages API can list a version pushed seconds ago **with no tags
@@ -86,6 +86,15 @@ the newest N, and the image just pushed is the newest. Two traps in
 - `ignore-versions` matches the version *name*, which for a container is its
   digest, not its tag. `^latest$` never matches anything, so it protects
   nothing and isn't used.
+- **An index's platform images are untagged versions.** `docker build`
+  attaches a provenance attestation by default, so the push is an OCI index
+  whose amd64 image is a separate, untagged GHCR version. The untagged prune
+  keeps only the newest `keep-untagged` of those, so it deleted the images
+  under every older date tag while the tags and indexes stayed: a pin to a
+  build from two nights before failed with `manifest unknown` (ForgeDB's
+  acme-companion pin, 2026-12-04). Builds now use `--provenance=false
+  --sbom=false`, so each build is one plain manifest kept by its own tag, and
+  the verify step fails if an index is ever published again.
 
 ## Verify after pruning
 
