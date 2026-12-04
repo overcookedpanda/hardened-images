@@ -228,7 +228,13 @@ jobs:
             [[ -n "${line// }" ]] && args+=(--build-arg "$line")
           done <<< "$BUILD_ARGS"
           # --pull re-resolves the base, so a patched base always lands.
-          docker build --pull --platform "$PLATFORM" \
+          # No provenance/SBOM attestations: they turn the push into an index
+          # whose per-platform image is an *untagged* GHCR version, and the
+          # untagged prune then deletes it from under every older tag, so a
+          # pinned digest stops pulling ("manifest unknown") after about two
+          # builds. A plain image manifest is one GHCR version per build, kept
+          # by its date or sha tag. See docs/pipeline.md, "Pruning".
+          docker build --pull --platform "$PLATFORM"             --provenance=false --sbom=false \
             -f "${DOCKERFILE:-$CONTEXT/Dockerfile}" \
             ${args[@]+"${args[@]}"} \
             --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
@@ -532,6 +538,16 @@ jobs:
               BAD=1
             fi
           done
+          # After any re-push: a published index would have its platform image
+          # pruned as an untagged version later, breaking digest pins.
+          MT="$(docker buildx imagetools inspect --raw "${IMAGE}@${WANT}" 2>/dev/null | jq -r '.mediaType // empty')"
+          case "$MT" in
+            application/vnd.oci.image.manifest.v1+json|application/vnd.docker.distribution.manifest.v2+json)
+              echo "published a plain image manifest: ok" ;;
+            *)
+              echo "::error::${IMAGE}@${WANT} is '${MT:-unreadable}', not a plain image manifest; the untagged prune will delete its platform image and break pins"
+              BAD=1 ;;
+          esac
           exit "$BAD"
 
       # ---------------------------------------------------------------------
