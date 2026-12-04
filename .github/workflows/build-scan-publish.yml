@@ -527,15 +527,6 @@ jobs:
             docker buildx imagetools inspect --format '{{json .Manifest}}' "$1" 2>/dev/null | jq -r '.digest // empty'
           }
           BAD=0
-          # A published index would have its image pruned as untagged later.
-          MT="$(docker buildx imagetools inspect --raw "${IMAGE}@${WANT}" 2>/dev/null | jq -r '.mediaType // empty')"
-          case "$MT" in
-            application/vnd.oci.image.manifest.v1+json|application/vnd.docker.distribution.manifest.v2+json)
-              echo "published a plain image manifest: ok" ;;
-            *)
-              echo "::error::${IMAGE}@${WANT} is '${MT:-unreadable}', not a plain image manifest; the untagged prune will delete its platform image and break pins"
-              BAD=1 ;;
-          esac
           for t in $TAGS; do
             GOT="$(digest_of "${IMAGE}:${t}")"
             if [[ "$GOT" == "$WANT" ]]; then echo "${t}: ok"; continue; fi
@@ -547,6 +538,16 @@ jobs:
               BAD=1
             fi
           done
+          # After any re-push: a published index would have its platform image
+          # pruned as an untagged version later, breaking digest pins.
+          MT="$(docker buildx imagetools inspect --raw "${IMAGE}@${WANT}" 2>/dev/null | jq -r '.mediaType // empty')"
+          case "$MT" in
+            application/vnd.oci.image.manifest.v1+json|application/vnd.docker.distribution.manifest.v2+json)
+              echo "published a plain image manifest: ok" ;;
+            *)
+              echo "::error::${IMAGE}@${WANT} is '${MT:-unreadable}', not a plain image manifest; the untagged prune will delete its platform image and break pins"
+              BAD=1 ;;
+          esac
           exit "$BAD"
 
       # ---------------------------------------------------------------------
