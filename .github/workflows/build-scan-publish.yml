@@ -278,7 +278,7 @@ jobs:
         run: |
           set -uo pipefail
           out="$GITHUB_STEP_SUMMARY"
-          printf '### Trivy scan: `%s`\n\n' "$NAME" >> "$out"
+          { echo "### Trivy scan: \`${NAME}\`"; echo ""; } >> "$out"
           if [[ ! -f trivy.txt ]] || ! command -v trivy >/dev/null; then
             echo "No report: the scan did not run." >> "$out"
             exit 0
