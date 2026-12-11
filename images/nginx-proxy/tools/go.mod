@@ -5,7 +5,7 @@
 // "v"); keep DOCKER_GEN_VERSION and DOCKER_GEN_COMMIT in the Dockerfile in step.
 //
 // Security floors above what docker-gen 0.17.2 and forego v0.18.8 pin, for
-// fixable HIGH findings in the Trivy gate: klauspost/compress v1.18.7,
+// fixable HIGH findings in the Trivy gate: klauspost/compress v1.20.2,
 // moby/go-archive v0.3.0, golang.org/x/crypto v0.55.0, golang.org/x/text v0.41.0.
 // Once upstream releases require these or newer, the floors are redundant.
 module hardened-nginx-proxy/tools
@@ -31,7 +31,7 @@ require (
 	github.com/fsouza/go-dockerclient v1.13.2 // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/huandu/xstrings v1.5.0 // indirect
-	github.com/klauspost/compress v1.18.7 // indirect
+	github.com/klauspost/compress v1.20.2 // indirect
 	github.com/mitchellh/copystructure v1.2.0 // indirect
 	github.com/mitchellh/reflectwalk v1.0.2 // indirect
 	github.com/moby/go-archive v0.3.0 // indirect
