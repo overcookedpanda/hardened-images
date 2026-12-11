@@ -47,7 +47,7 @@ RUN set -e; \
 # ---------------------------------------------------------------------------
 # acme.sh at a pinned release, checked against its tarball's SHA-256.
 # ---------------------------------------------------------------------------
-FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS acmesh
+FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc AS acmesh
 ARG ACMESH_VERSION
 ARG ACMESH_SHA256
 ADD --checksum=sha256:${ACMESH_SHA256} \
@@ -63,7 +63,7 @@ RUN mkdir /src && tar -xzf /acme.sh.tar.gz -C /src --strip-components=1
 # nginx-proxy needs. `apk upgrade` plus the nightly rebuild keep packages
 # patched; the pipeline's Trivy gate fails on any fixable CRITICAL/HIGH/MEDIUM.
 # ---------------------------------------------------------------------------
-FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
 ARG ACME_COMPANION_VERSION
 ARG ACMESH_VERSION
 ARG DOCKER_GEN_VERSION
