@@ -49,7 +49,7 @@ RUN set -e; \
 # update-upstream.sh) with our template patch applied. The build fails if the
 # patch no longer applies, which is the signal to revisit it on a bump.
 # ---------------------------------------------------------------------------
-FROM dhi.io/nginx:1.31.10-alpine3.24-dev AS app
+FROM dhi.io/nginx:1.31.11-alpine3.24-dev AS app
 COPY upstream/ /app/
 COPY patches/ /tmp/patches/
 RUN set -e; \
@@ -61,7 +61,7 @@ RUN set -e; \
 # Runtime: the hardened nginx image plus the two Go binaries, the template and
 # a POSIX-sh entrypoint. No bash, openssl, apk or curl.
 # ---------------------------------------------------------------------------
-FROM dhi.io/nginx:1.31.10-alpine3.24
+FROM dhi.io/nginx:1.31.11-alpine3.24
 ARG DOCKER_GEN_VERSION
 ARG NGINX_PROXY_VERSION
 
