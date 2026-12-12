@@ -1,9 +1,9 @@
 # hardened-images
 
 Drop-in, hardened rebuilds of a few self-hosting staples, and the GitHub
-Actions pipeline that keeps them patched. Every image is rebuilt nightly,
-smoke-tested, and published only if a Trivy scan finds no fixable
-vulnerabilities above its threshold.
+Actions pipeline that keeps them patched. Every image is rebuilt nightly for
+`linux/amd64` and `linux/arm64`, smoke-tested on each, and published only if
+a Trivy scan of each finds no fixable vulnerabilities above its threshold.
 
 | Image | Drop-in for | What's different |
 |---|---|---|
@@ -27,8 +27,11 @@ docker pull ghcr.io/overcookedpanda/hardened-airflow:2.11.2
 | `<upstream version>` | e.g. `12.3`, `1.11.6`, `2.8.2`, `2.11.2`. Moves with patch rebuilds of that version. |
 | `sha-<12 chars>` | The build of one commit. Immutable. |
 | `<YYYYMMDD>` | A nightly rebuild against newer base packages. Immutable. |
+| `<tag>-amd64`, `<tag>-arm64` | One platform's image of a `sha-*` or date build. Kept as long as the build is. |
 
-Pin a `sha-*` or date tag (or a digest) when you need an image held still.
+Every tag but the arch tags is a multi-arch index, so the same tag or digest
+pulls the right image on an amd64 or an arm64 host. Pin a `sha-*` or date tag
+(or a digest) when you need an image held still.
 
 ## The pipeline
 
@@ -36,16 +39,21 @@ Every image goes through one reusable workflow,
 [`build-scan-publish.yml`](.github/workflows/build-scan-publish.yml):
 
 ```
-build -> smoke test -> Trivy report (all severities, kept 30 days)
-      -> Trivy gate (fixable findings only; OS and language packages
-                     get separate thresholds)
-      -> diff against the published image (packages and CVEs)
-      -> push      only if the gate passed; nightly runs only if packages changed
-      -> alert     only when the rebuild resolved CVEs
-      -> prune old versions, then verify the published tags survived
+per platform, on a native amd64 or arm64 runner:
+  build -> smoke test -> Trivy report (all severities, kept 30 days)
+        -> Trivy gate (fixable findings only; OS and language packages
+                       get separate thresholds)
+        -> diff against the published image (packages and CVEs)
+        -> push the arch tag   only if the gate passed; nightly runs only
+                               if packages changed
+then, once every platform passed:
+  join  -> one index under sha-*/date, latest and the version tag
+        -> prune old builds, never a platform image a kept build uses
+        -> verify the tags, and that every kept build still pulls
+        -> alert   only when the rebuild resolved CVEs
 ```
 
-Pull requests build, smoke-test and scan, and never publish. Use it for your
+Pull requests build, smoke-test and scan every platform, and never publish. Use it for your
 own images too: see [docs/using-the-workflow.md](docs/using-the-workflow.md),
 and [docs/pipeline.md](docs/pipeline.md) for why each step is there.
 

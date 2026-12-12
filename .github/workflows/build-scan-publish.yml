@@ -1,17 +1,26 @@
 name: Build, scan and publish an image
 
-# Reusable workflow: build one container image, smoke-test it, scan it with
-# Trivy, and publish it only if the scan passes. The image that gets pushed is
-# the exact image that was scanned.
+# Reusable workflow: build one container image for each platform, smoke-test
+# and scan each one, and publish them under one multi-arch tag only if every
+# platform passes. Each image that gets pushed is the exact image that was
+# scanned.
 #
-#   build -> smoke test -> Trivy report (all severities, artifact)
-#         -> Trivy gate (fixable findings only, split by package type)
-#         -> diff against the published image (packages and CVEs)
-#         -> push            [gate passed; nightly runs only if packages changed]
-#         -> alert           [only when the rebuild resolved CVEs]
-#         -> prune old GHCR versions -> verify the tags survived the prune
+#   prepare -> one job per platform, each on a native runner (no QEMU):
+#                build -> smoke test -> Trivy report (all severities, artifact)
+#                -> Trivy gate (fixable findings only, split by package type)
+#                -> diff against the published image for that platform
+#                -> push a plain image manifest under its arch tag
+#                   (sha-<commit>-amd64, ...) [gate passed; nightly runs
+#                   only if packages changed]
+#           -> publish, after every platform passed:
+#                join the arch images into an index under the real tags
+#                (sha-<commit> or the date, latest, extra-tags)
+#                -> prune, never deleting a manifest a kept index references
+#                -> verify the tags, and that every platform image of every
+#                   kept build still pulls
+#                -> alert [only when the rebuild resolved CVEs]
 #
-# Pull requests build, smoke-test and scan, and never publish.
+# Pull requests build, smoke-test and scan every platform, and never publish.
 #
 # Why the nightly run skips no-op pushes: `apt-get update` / `apk upgrade`
 # rewrite package indexes on every build, so a rebuild gets a new layer digest
@@ -48,11 +57,16 @@ on:
         required: false
         type: string
         default: ''
-      platform:
-        description: 'Target platform. One platform, because the image is scanned locally before it is pushed.'
+      platforms:
+        description: 'Platforms to build, comma-separated (linux/amd64, linux/arm64). Each builds, is scanned and is pushed on its own native runner.'
         required: false
         type: string
-        default: 'linux/amd64'
+        default: 'linux/amd64,linux/arm64'
+      platform:
+        description: 'Deprecated: a single platform. When set, it replaces platforms.'
+        required: false
+        type: string
+        default: ''
       registry:
         description: 'Registry to publish to (ghcr.io or docker.io)'
         required: false
@@ -114,12 +128,12 @@ on:
         type: boolean
         default: true
       keep-versions:
-        description: 'Versions to keep when pruning'
+        description: 'Builds to keep when pruning. A build is one published tag set (its index and the platform images it references), however many GHCR versions that is.'
         required: false
         type: number
         default: 10
       keep-untagged:
-        description: 'Untagged versions to keep when pruning (keep a floor; see docs/pipeline.md)'
+        description: 'Untagged versions that no kept build references to keep anyway when pruning'
         required: false
         type: number
         default: 3
@@ -142,41 +156,34 @@ on:
     outputs:
       image:
         description: 'Image reference (registry/namespace/name)'
-        value: ${{ jobs.image.outputs.image }}
+        value: ${{ jobs.prepare.outputs.image }}
       digest:
-        description: 'Digest of the published image (empty when nothing was published)'
-        value: ${{ jobs.image.outputs.digest }}
+        description: 'Digest of the published index (empty when nothing was published)'
+        value: ${{ jobs.publish.outputs.digest }}
       published:
         description: "'true' when a new version was pushed"
-        value: ${{ jobs.image.outputs.published }}
+        value: ${{ jobs.publish.outputs.published }}
       resolved-count:
-        description: 'CVEs the new image resolved against the previously published one'
-        value: ${{ jobs.image.outputs.resolved-count }}
+        description: 'CVEs the new image resolved against the previously published one, across platforms'
+        value: ${{ jobs.publish.outputs.resolved-count }}
 
 jobs:
-  image:
+  # -------------------------------------------------------------------------
+  # Resolve once what every other job must agree on: the image name, whether
+  # this run publishes, the platform matrix and the tags. The date tag is
+  # taken here so a nightly run that crosses midnight still has one tag.
+  # -------------------------------------------------------------------------
+  prepare:
     runs-on: ubuntu-latest
-    # Callers must grant at least these.
-    permissions:
-      contents: read
-      packages: write   # push to GHCR and prune old versions
-    concurrency:
-      group: image-${{ inputs.image-name }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
-      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    permissions: {}
     outputs:
       image: ${{ steps.vars.outputs.image }}
-      digest: ${{ steps.push.outputs.digest }}
-      published: ${{ steps.push.outcome == 'success' }}
-      resolved-count: ${{ steps.diff.outputs.resolved_count }}
-    env:
-      CANDIDATE: candidate-${{ inputs.image-name }}:${{ github.run_id }}
-      TRIVY_CACHE: ${{ github.workspace }}/.cache/trivy
+      push: ${{ steps.vars.outputs.push }}
+      primary: ${{ steps.vars.outputs.primary }}
+      tags: ${{ steps.vars.outputs.tags }}
+      matrix: ${{ steps.vars.outputs.matrix }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Resolve image name and publish mode
+      - name: Resolve image, platforms and tags
         id: vars
         shell: bash
         env:
@@ -186,16 +193,95 @@ jobs:
           NAME: ${{ inputs.image-name }}
           PUBLISH: ${{ inputs.publish }}
           EVENT: ${{ github.event_name }}
+          PLATFORMS: ${{ inputs.platforms }}
+          PLATFORM: ${{ inputs.platform }}
+          TAG_LATEST: ${{ inputs.tag-latest }}
+          EXTRA_TAGS: ${{ inputs.extra-tags }}
         run: |
           set -euo pipefail
           ns="${NAMESPACE:-$OWNER}"
           image="${REGISTRY}/${ns,,}/${NAME}"
           push=false
           if [[ "$PUBLISH" == "true" && "$EVENT" != "pull_request" ]]; then push=true; fi
-          echo "image=$image" >> "$GITHUB_OUTPUT"
-          echo "push=$push" >> "$GITHUB_OUTPUT"
-          echo "IMAGE=$image" >> "$GITHUB_ENV"
+
+          # One job per platform, each on a runner of that architecture, so
+          # nothing is emulated and each image is smoke-tested on real
+          # hardware of its own kind.
+          if [[ -n "$PLATFORM" ]]; then
+            echo "::warning::the platform input is deprecated; use platforms"
+            PLATFORMS="$PLATFORM"
+          fi
+          matrix='[]'
+          IFS=',' read -ra wanted <<< "$PLATFORMS"
+          for p in "${wanted[@]}"; do
+            p="${p//[[:space:]]/}"
+            [[ -z "$p" ]] && continue
+            case "$p" in
+              linux/amd64) arch=amd64; runner=ubuntu-latest ;;
+              linux/arm64|linux/arm64/v8) p=linux/arm64; arch=arm64; runner=ubuntu-24.04-arm ;;
+              *) echo "::error::unsupported platform '$p' (supported: linux/amd64, linux/arm64)"; exit 1 ;;
+            esac
+            matrix="$(jq -c --arg p "$p" --arg a "$arch" --arg r "$runner" \
+              '. + [{platform: $p, arch: $a, runner: $r}] | unique_by(.platform)' <<< "$matrix")"
+          done
+          [[ "$(jq length <<< "$matrix")" -gt 0 ]] || { echo "::error::no platforms to build"; exit 1; }
+
+          # Scheduled runs rebuild the same commit against newer packages, so
+          # they get a date tag: reusing sha-<commit> would overwrite it daily
+          # and stop it meaning "the build of that commit".
+          if [[ "$EVENT" == "schedule" ]]; then
+            primary="$(date -u +'%Y%m%d')"
+          else
+            primary="sha-${GITHUB_SHA::12}"
+          fi
+          tags=("$primary")
+          [[ "$TAG_LATEST" == "true" ]] && tags+=(latest)
+          for t in $EXTRA_TAGS; do tags+=("$t"); done
+
+          {
+            echo "image=$image"
+            echo "push=$push"
+            echo "primary=$primary"
+            echo "tags=${tags[*]}"
+            echo "matrix=$matrix"
+          } >> "$GITHUB_OUTPUT"
           echo "Image: $image (publish: $push)"
+          echo "Platforms: $(jq -r 'map(.platform) | join(", ")' <<< "$matrix")"
+          echo "Tags: ${tags[*]} (arch tags: ${primary}-<arch>)"
+
+  # -------------------------------------------------------------------------
+  # One job per platform, on a native runner. Each builds, smoke-tests, scans
+  # and gates its own image, and pushes it under its own arch tag as a plain
+  # image manifest. Nothing here moves a tag anyone pulls: the publish job
+  # does that, once every platform has passed.
+  # -------------------------------------------------------------------------
+  build:
+    name: build (${{ matrix.arch }})
+    needs: prepare
+    runs-on: ${{ matrix.runner }}
+    # Callers must grant at least these.
+    permissions:
+      contents: read
+      packages: write   # push the arch tag to GHCR
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    concurrency:
+      group: image-${{ inputs.image-name }}-${{ matrix.arch }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    env:
+      IMAGE: ${{ needs.prepare.outputs.image }}
+      PUSH: ${{ needs.prepare.outputs.push }}
+      ARCH: ${{ matrix.arch }}
+      PLATFORM: ${{ matrix.platform }}
+      ARCH_TAG: ${{ needs.prepare.outputs.primary }}-${{ matrix.arch }}
+      CANDIDATE: candidate-${{ inputs.image-name }}-${{ matrix.arch }}:${{ github.run_id }}
+      TRIVY_CACHE: ${{ github.workspace }}/.cache/trivy
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # Docker Hardened Images answer only authenticated pulls, even the free
       # ones. Dependabot runs read Dependabot secrets, not Actions secrets, so
@@ -220,21 +306,30 @@ jobs:
           CONTEXT: ${{ inputs.context }}
           DOCKERFILE: ${{ inputs.dockerfile }}
           BUILD_ARGS: ${{ inputs.build-args }}
-          PLATFORM: ${{ inputs.platform }}
         run: |
           set -euo pipefail
+          # Native builds only: an emulated build would also be smoke-tested
+          # under emulation, which proves little about the real thing.
+          case "$(docker info --format '{{.Architecture}}')" in
+            x86_64|amd64) host=amd64 ;;
+            aarch64|arm64) host=arm64 ;;
+            *) host=unknown ;;
+          esac
+          if [[ "$host" != "$ARCH" ]]; then
+            echo "::error::runner is $host, not $ARCH; refusing to build under emulation"
+            exit 1
+          fi
           args=()
           while IFS= read -r line; do
             [[ -n "${line// }" ]] && args+=(--build-arg "$line")
           done <<< "$BUILD_ARGS"
           # --pull re-resolves the base, so a patched base always lands.
           # No provenance/SBOM attestations: they turn the push into an index
-          # whose per-platform image is an *untagged* GHCR version, and the
-          # untagged prune then deletes it from under every older tag, so a
-          # pinned digest stops pulling ("manifest unknown") after about two
-          # builds. A plain image manifest is one GHCR version per build, kept
-          # by its date or sha tag. See docs/pipeline.md, "Pruning".
-          docker build --pull --platform "$PLATFORM"             --provenance=false --sbom=false \
+          # whose image is an *untagged* GHCR version. Each platform pushes a
+          # plain image manifest under its own arch tag, and the publish job
+          # builds the index. See docs/pipeline.md, "Pruning".
+          docker build --pull --platform "$PLATFORM" \
+            --provenance=false --sbom=false \
             -f "${DOCKERFILE:-$CONTEXT/Dockerfile}" \
             ${args[@]+"${args[@]}"} \
             --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
@@ -278,7 +373,7 @@ jobs:
         run: |
           set -uo pipefail
           out="$GITHUB_STEP_SUMMARY"
-          { echo "### Trivy scan: \`${NAME}\`"; echo ""; } >> "$out"
+          { echo "### Trivy scan: \`${NAME}\` (${ARCH})"; echo ""; } >> "$out"
           if [[ ! -f trivy.txt ]] || ! command -v trivy >/dev/null; then
             echo "No report: the scan did not run." >> "$out"
             exit 0
@@ -367,14 +462,19 @@ jobs:
       # Scanning needs GitHub Advanced Security, and upload-sarif fails hard
       # without it. On a public repository you can add the SARIF upload (and
       # `security-events: write`) after the gate.
+      # An artifact rather than a SARIF upload: on a private repository Code
+      # Scanning needs GitHub Advanced Security, and upload-sarif fails hard
+      # without it. On a public repository you can add the SARIF upload (and
+      # `security-events: write`) after the gate.
       - name: Archive Trivy report
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: trivy-${{ inputs.image-name }}-${{ github.run_id }}
+          name: trivy-${{ inputs.image-name }}-${{ matrix.arch }}-${{ github.run_id }}
           path: trivy.txt
           retention-days: 30
           if-no-files-found: ignore
+          overwrite: true
 
       # ---------------------------------------------------------------------
       # Gate: fails the build. Only fixable findings block (--ignore-unfixed):
@@ -385,7 +485,6 @@ jobs:
       #
       # Nothing that can fail belongs above this step except the build and the
       # smoke test: a failing step above it skips the gate and the publish.
-      # ---------------------------------------------------------------------
       - name: Trivy gate
         shell: bash
         env:
@@ -411,11 +510,13 @@ jobs:
           [[ -n "$LIB_SEV" ]] && gate library "$LIB_SEV"
           echo "Gate passed."
 
+
       # ---------------------------------------------------------------------
-      # Publish. Only reached when the gate passed.
+      # Push this platform's image under its arch tag. Only reached when the
+      # gate passed.
       # ---------------------------------------------------------------------
       - name: Log in to the registry
-        if: steps.vars.outputs.push == 'true'
+        if: env.PUSH == 'true'
         shell: bash
         env:
           REGISTRY: ${{ inputs.registry }}
@@ -436,15 +537,16 @@ jobs:
       # Packages decide whether to publish; CVEs decide whether to alert. The
       # package list comes from Trivy rather than dpkg or apk, so it works on
       # images with no package manager and covers vendored binaries too.
+      # Compares against this platform's image under the published `latest`.
       - name: Diff against the published image
         id: diff
-        if: steps.vars.outputs.push == 'true'
+        if: env.PUSH == 'true'
         shell: bash
         env:
           SKIP_UNCHANGED: ${{ inputs.skip-unchanged-nightly }}
+          PREV: prev-${{ inputs.image-name }}-${{ matrix.arch }}:${{ github.run_id }}
         run: |
           set -uo pipefail
-          PREV="${IMAGE}:latest"
           trivy_json() {
             trivy image --quiet --format json --cache-dir "$TRIVY_CACHE" \
               --skip-db-update --skip-java-db-update "$@"
@@ -461,17 +563,41 @@ jobs:
               | jq -r '[.Results[]?.Vulnerabilities[]? | "\(.VulnerabilityID)|\(.Severity)"] | unique[]' \
               | sort -u
           }
+          # The digest of this platform's image under `latest`, or nothing.
+          # `latest` is an index on multi-arch images, and a plain manifest on
+          # images published before them (amd64 only).
+          platform_digest() {
+            local ref="$1" raw p_os="${PLATFORM%%/*}" p_arch="${PLATFORM#*/}"
+            p_arch="${p_arch%%/*}"
+            raw="$(docker buildx imagetools inspect --raw "$ref" 2>/dev/null)" || return 0
+            case "$(jq -r '.mediaType // empty' <<< "$raw")" in
+              *image.index*|*manifest.list*)
+                jq -r --arg os "$p_os" --arg arch "$p_arch" \
+                  '[.manifests[]? | select(.platform.os == $os and .platform.architecture == $arch)][0].digest // empty' \
+                  <<< "$raw" ;;
+              *)
+                local cfg
+                cfg="$(docker buildx imagetools inspect --format '{{json .Image}}' "$ref" 2>/dev/null)" || return 0
+                if [[ "$(jq -r '"\(.os)/\(.architecture)"' <<< "$cfg")" == "${p_os}/${p_arch}" ]]; then
+                  docker buildx imagetools inspect --format '{{json .Manifest}}' "$ref" | jq -r '.digest // empty'
+                fi ;;
+            esac
+          }
 
           packages "$CANDIDATE" > new_pkgs.txt
           cves "$CANDIDATE" > new_cves.txt
           : > resolved.txt
           : > introduced.txt
 
-          if ! docker pull -q "$PREV" >/dev/null 2>&1; then
-            echo "No published image yet: first publish."
+          PREV_DIGEST="$(platform_digest "${IMAGE}:latest")"
+          echo "prev_digest=${PREV_DIGEST}" >> "$GITHUB_OUTPUT"
+          if [[ -z "$PREV_DIGEST" ]] \
+            || ! docker pull -q --platform "$PLATFORM" "${IMAGE}@${PREV_DIGEST}" >/dev/null 2>&1; then
+            echo "No published ${PLATFORM} image yet: first publish for this platform."
             printf 'should_push=true\nresolved_count=0\nintroduced_count=0\n' >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          docker tag "${IMAGE}@${PREV_DIGEST}" "$PREV"
 
           packages "$PREV" > old_pkgs.txt
           cves "$PREV" > old_cves.txt
@@ -493,14 +619,14 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           {
             echo ""
-            echo "### Change against the published image"
+            echo "### Change against the published image (${ARCH})"
             echo ""
             echo "| | |"
             echo "|---|---|"
             echo "| package lines changed | ${PKG_DELTA} |"
             echo "| CVEs resolved | ${RESOLVED} |"
             echo "| CVEs introduced | ${INTRODUCED} |"
-            echo "| publishing | ${SHOULD_PUSH} (${REASON}) |"
+            echo "| pushing | ${SHOULD_PUSH} (${REASON}) |"
             for f in resolved introduced; do
               if [[ -s "$f.txt" ]]; then
                 echo ""; echo "${f^}:"; echo '```'; sed 's/|/  /' "$f.txt"; echo '```'
@@ -508,37 +634,183 @@ jobs:
             done
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Tag and push
+      - name: Push the arch tag
         id: push
-        if: steps.vars.outputs.push == 'true' && steps.diff.outputs.should_push == 'true'
+        if: env.PUSH == 'true' && steps.diff.outputs.should_push == 'true'
         shell: bash
-        env:
-          TAG_LATEST: ${{ inputs.tag-latest }}
-          EXTRA_TAGS: ${{ inputs.extra-tags }}
         run: |
           set -euo pipefail
-          # Scheduled runs rebuild the same commit against newer packages, so
-          # they get a date tag: reusing sha-<commit> would overwrite it daily
-          # and stop it meaning "the build of that commit".
-          if [[ "$GITHUB_EVENT_NAME" == "schedule" ]]; then
-            PRIMARY="$(date -u +'%Y%m%d')"
+          docker tag "$CANDIDATE" "${IMAGE}:${ARCH_TAG}"
+          docker push -q "${IMAGE}:${ARCH_TAG}"
+          DIGEST="$(docker buildx imagetools inspect --format '{{json .Manifest}}' "${IMAGE}:${ARCH_TAG}" | jq -r '.digest // empty')"
+          MT="$(docker buildx imagetools inspect --raw "${IMAGE}@${DIGEST}" | jq -r '.mediaType // empty')"
+          # The publish job's index must point at plain image manifests: an
+          # index here would bring back untagged platform images.
+          case "$MT" in
+            application/vnd.oci.image.manifest.v1+json|application/vnd.docker.distribution.manifest.v2+json) ;;
+            *) echo "::error::${IMAGE}:${ARCH_TAG} is '${MT:-unreadable}', not a plain image manifest"; exit 1 ;;
+          esac
+          echo "digest=${DIGEST}" >> "$GITHUB_OUTPUT"
+          echo "Pushed ${IMAGE}:${ARCH_TAG} (${DIGEST})"
+
+      # What the publish job needs from this platform. An artifact, because a
+      # matrix job has one set of outputs for all its legs.
+      - name: Record the result for the publish job
+        if: env.PUSH == 'true'
+        shell: bash
+        env:
+          SHOULD_PUSH: ${{ steps.diff.outputs.should_push }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+          PREV_DIGEST: ${{ steps.diff.outputs.prev_digest }}
+        run: |
+          set -euo pipefail
+          mkdir -p result
+          jq -n --arg platform "$PLATFORM" --arg arch "$ARCH" --arg tag "$ARCH_TAG" \
+            --arg digest "$DIGEST" --arg prev "$PREV_DIGEST" --arg should "$SHOULD_PUSH" \
+            '{platform: $platform, arch: $arch, tag: $tag, pushed: ($digest != ""),
+              digest: $digest, prev_digest: $prev, should_push: ($should == "true")}' \
+            > result/result.json
+          cp resolved.txt introduced.txt result/ 2>/dev/null || true
+          cat result/result.json
+
+      - name: Upload the result
+        if: env.PUSH == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: result-${{ inputs.image-name }}-${{ matrix.arch }}-${{ github.run_id }}
+          path: result/
+          retention-days: 1
+          if-no-files-found: error
+          overwrite: true
+
+      - name: Alert - build, smoke test or gate failed
+        if: failure() && github.event_name != 'pull_request'
+        shell: bash
+        env:
+          WEBHOOK: ${{ secrets.discord-webhook }}
+          NAME: ${{ inputs.image-name }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -uo pipefail
+          [[ -z "$WEBHOOK" ]] && exit 0
+          TITLE="${NAME} (${ARCH}): build or security gate failed"
+          DESC="No tag was moved. The ${ARCH} build or smoke test broke, or the gate found a fixable vulnerability that is not accepted in the trivyignore file. See the run summary."
+          jq -n --arg title "$TITLE" --arg desc "$DESC" --arg url "$RUN_URL" \
+            '{embeds:[{title:$title, description:$desc, url:$url, color:15158332}]}' \
+          | curl -sS -X POST -H 'Content-Type: application/json' -d @- "$WEBHOOK"
+
+  # -------------------------------------------------------------------------
+  # Runs only when every platform passed. Joins the arch images into one
+  # index under the tags people pull, prunes, and checks that nothing a kept
+  # build needs was pruned. On pull requests it only shows what a prune
+  # would delete.
+  # -------------------------------------------------------------------------
+  publish:
+    needs: [ prepare, build ]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write   # create the index tags, prune old versions
+    concurrency:
+      group: publish-${{ inputs.image-name }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    outputs:
+      digest: ${{ steps.join.outputs.digest }}
+      published: ${{ steps.join.outputs.published == 'true' }}
+      resolved-count: ${{ steps.join.outputs.resolved_count }}
+    env:
+      IMAGE: ${{ needs.prepare.outputs.image }}
+      PUSH: ${{ needs.prepare.outputs.push }}
+      PRIMARY: ${{ needs.prepare.outputs.primary }}
+      TAGS: ${{ needs.prepare.outputs.tags }}
+      MATRIX: ${{ needs.prepare.outputs.matrix }}
+      NAME: ${{ inputs.image-name }}
+      PRUNE: ${{ inputs.prune && inputs.registry == 'ghcr.io' }}
+    steps:
+      - name: Download the platform results
+        if: env.PUSH == 'true'
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          pattern: result-${{ inputs.image-name }}-*-${{ github.run_id }}
+          path: results
+
+      - name: Log in to the registry
+        if: env.PUSH == 'true' || env.PRUNE == 'true'
+        shell: bash
+        env:
+          REGISTRY: ${{ inputs.registry }}
+          REG_USER: ${{ secrets.registry-username }}
+          REG_PASS: ${{ secrets.registry-password }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          if [[ "$REGISTRY" == "ghcr.io" && -z "$REG_PASS" ]]; then
+            echo "$GH_TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
           else
-            PRIMARY="sha-${GITHUB_SHA::12}"
+            [[ -n "$REG_USER" && -n "$REG_PASS" ]] \
+              || { echo "::error::registry-username / registry-password are needed for $REGISTRY"; exit 1; }
+            echo "$REG_PASS" | docker login "$REGISTRY" -u "$REG_USER" --password-stdin
           fi
-          TAGS=("$PRIMARY")
-          [[ "$TAG_LATEST" == "true" ]] && TAGS+=(latest)
-          for t in $EXTRA_TAGS; do TAGS+=("$t"); done
 
-          for t in "${TAGS[@]}"; do
-            docker tag "$CANDIDATE" "${IMAGE}:${t}"
-            docker push -q "${IMAGE}:${t}"
+      # A platform that changed this run contributes its new arch image. On a
+      # nightly run, a platform whose packages did not change contributes the
+      # image already published for it, so one changed platform still
+      # publishes. The prune keeps that older image for as long as a kept
+      # index references it.
+      - name: Join the platform images into the index
+        id: join
+        if: env.PUSH == 'true'
+        shell: bash
+        env:
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          sources=(); own=(); arch_tags=(); rows=(); pushed_any=false
+          : > resolved.txt
+          : > introduced.txt
+          mapfile -t arches < <(jq -r '.[].arch' <<< "$MATRIX")
+          for a in "${arches[@]}"; do
+            dir="results/result-${NAME}-${a}-${RUN_ID}"
+            [[ -f "$dir/result.json" ]] || { echo "::error::no result from the ${a} build"; exit 1; }
+            r="$(cat "$dir/result.json")"
+            platform="$(jq -r .platform <<< "$r")"
+            if [[ "$(jq -r .pushed <<< "$r")" == "true" ]]; then
+              d="$(jq -r .digest <<< "$r")"
+              sources+=("${IMAGE}@${d}"); own+=("$d")
+              arch_tags+=("$(jq -r .tag <<< "$r")=${d}")
+              rows+=("| ${platform} | \`${d}\` | new, as \`$(jq -r .tag <<< "$r")\` |")
+              pushed_any=true
+              cat "$dir/resolved.txt" >> resolved.txt 2>/dev/null || true
+              cat "$dir/introduced.txt" >> introduced.txt 2>/dev/null || true
+            else
+              d="$(jq -r .prev_digest <<< "$r")"
+              [[ -n "$d" ]] || { echo "::error::${platform} pushed nothing and has no published image to reuse"; exit 1; }
+              sources+=("${IMAGE}@${d}"); own+=("$d")
+              rows+=("| ${platform} | \`${d}\` | unchanged, reused from \`latest\` |")
+            fi
           done
+          sort -u -o resolved.txt resolved.txt
+          sort -u -o introduced.txt introduced.txt
 
-          DIGEST="$(docker inspect --format='{{index .RepoDigests 0}}' "${IMAGE}:${PRIMARY}")"
+          if [[ "$pushed_any" != "true" ]]; then
+            echo "published=false" >> "$GITHUB_OUTPUT"
+            echo "Nightly rebuild produced an identical package set on every platform; nothing published." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          tag_args=()
+          for t in $TAGS; do tag_args+=(-t "${IMAGE}:${t}"); done
+          docker buildx imagetools create "${tag_args[@]}" "${sources[@]}"
+          INDEX="$(docker buildx imagetools inspect --format '{{json .Manifest}}' "${IMAGE}:${PRIMARY}" | jq -r '.digest // empty')"
+          [[ -n "$INDEX" ]] || { echo "::error::could not read back ${IMAGE}:${PRIMARY}"; exit 1; }
           {
-            echo "primary_tag=${PRIMARY}"
-            echo "tags=${TAGS[*]}"
-            echo "digest=${DIGEST#*@}"
+            echo "published=true"
+            echo "digest=${INDEX}"
+            echo "protect=${INDEX} ${own[*]}"
+            echo "arch_tags=${arch_tags[*]}"
+            echo "resolved_count=$(wc -l < resolved.txt | tr -d ' ')"
+            echo "introduced_count=$(wc -l < introduced.txt | tr -d ' ')"
           } >> "$GITHUB_OUTPUT"
           {
             echo ""
@@ -547,98 +819,200 @@ jobs:
             echo "| | |"
             echo "|---|---|"
             echo "| image | \`${IMAGE}\` |"
-            echo "| tags | ${TAGS[*]} |"
-            echo "| digest | \`${DIGEST#*@}\` |"
+            echo "| tags | ${TAGS} |"
+            echo "| index digest | \`${INDEX}\` |"
+            echo ""
+            echo "| Platform | Image | |"
+            echo "|---|---|---|"
+            printf '%s\n' "${rows[@]}"
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Note skipped publish
-        if: steps.vars.outputs.push == 'true' && steps.diff.outputs.should_push == 'false'
-        run: echo "Nightly rebuild produced an identical package set; nothing published." >> "$GITHUB_STEP_SUMMARY"
-
       # ---------------------------------------------------------------------
-      # Prune (GHCR only). Untagged versions are leftovers from retagging and
-      # go first; then total retained versions are capped. Both keep the
-      # newest N, and the image just pushed is the newest. Two traps:
+      # Prune (GHCR only), index-aware. A build is a version carrying a tag
+      # other than an arch tag: the index of a multi-arch build, or the plain
+      # manifest of a build from before multi-arch. The newest keep-versions
+      # builds are kept, and so is every manifest a kept index references,
+      # whatever its own tags say. Everything else goes, except:
       #
-      #   * The packages API can list a version pushed seconds ago with no
-      #     tags yet. With keep-untagged 0, the untagged prune can then delete
-      #     the image it just published. Keep a floor.
-      #   * `ignore-versions` matches the version *name*, which for a
-      #     container is its digest, not its tag. `^latest$` never matches, so
-      #     it is not a protection and is not used.
+      #   * anything this run pushed or referenced (the packages API can list
+      #     a version pushed seconds ago with no tags yet),
+      #   * anything created in the last 6 hours (another run's arch images
+      #     waiting for their index),
+      #   * the newest keep-untagged untagged versions.
       #
-      # The verify step below is the backstop either way.
+      # If the kept indexes can't be read, nothing is deleted. On pull
+      # requests this step only lists what it would delete. The verify step
+      # below is the backstop either way.
       # ---------------------------------------------------------------------
-      - name: Prune untagged versions
-        if: steps.push.outcome == 'success' && inputs.prune && inputs.registry == 'ghcr.io'
-        continue-on-error: true
-        uses: actions/delete-package-versions@e5bc658cc4c965c472efe991f8beea3981499c55 # v5.0.0
-        with:
-          package-name: ${{ inputs.image-name }}
-          package-type: container
-          delete-only-untagged-versions: true
-          min-versions-to-keep: ${{ inputs.keep-untagged }}
-
       - name: Prune old versions
-        if: steps.push.outcome == 'success' && inputs.prune && inputs.registry == 'ghcr.io'
+        id: prune
+        if: env.PRUNE == 'true' && (steps.join.outputs.published == 'true' || github.event_name == 'pull_request')
         continue-on-error: true
-        uses: actions/delete-package-versions@e5bc658cc4c965c472efe991f8beea3981499c55 # v5.0.0
-        with:
-          package-name: ${{ inputs.image-name }}
-          package-type: container
-          min-versions-to-keep: ${{ inputs.keep-versions }}
-
-      # A host tracking `latest` fails its next pull if the prune took the tag.
-      # The local image and its layers are still here, so a missing tag is
-      # re-pushed rather than only reported.
-      - name: Verify published tags
-        id: verify
-        if: steps.push.outcome == 'success'
         shell: bash
         env:
-          TAGS: ${{ steps.push.outputs.tags }}
-          WANT: ${{ steps.push.outputs.digest }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          KEEP_VERSIONS: ${{ inputs.keep-versions }}
+          KEEP_UNTAGGED: ${{ inputs.keep-untagged }}
+          PROTECT: ${{ steps.join.outputs.protect }}
+          DRY_RUN: ${{ steps.join.outputs.published != 'true' }}
+          GRACE_HOURS: '6'
+        run: |
+          set -euo pipefail
+          : > kept-builds.txt
+          owner="${IMAGE#*/}"; owner="${owner%%/*}"
+          if [[ "$(gh api "users/${owner}" --jq .type)" == "Organization" ]]; then
+            url="orgs/${owner}/packages/container/${NAME}/versions"
+          else
+            url="users/${owner}/packages/container/${NAME}/versions"
+          fi
+          echo '[]' > versions.json
+          for page in $(seq 1 50); do
+            gh api "${url}?per_page=100&page=${page}" > page.json
+            jq -s '.[0] + .[1]' versions.json page.json > all.json && mv all.json versions.json
+            [[ "$(jq length page.json)" -lt 100 ]] && break
+          done
+          total="$(jq length versions.json)"
+          [[ "$total" -gt 0 ]] || { echo "::warning::no versions listed for ${NAME}; nothing pruned"; exit 0; }
+
+          ARCH_RE='-(amd64|arm64|arm|armv[5-8]|386|ppc64le|s390x|riscv64)$'
+          jq -r --arg re "$ARCH_RE" --arg runtags "$TAGS latest" --argjson keep "$KEEP_VERSIONS" '
+            map({id, digest: .name, created: .created_at, tags: (.metadata.container.tags // [])})
+            | sort_by(.created) | reverse
+            | ($runtags | split(" ") | map(select(. != ""))) as $rt
+            | [.[] | select((.tags | length) > 0 and any(.tags[]; test($re) | not))] as $builds
+            | ($builds[:$keep] + [$builds[] | select(any(.tags[]; . as $t | $rt | any(. == $t)))])
+            | map(.digest) | unique[]' versions.json > kept-builds.txt
+
+          # Every manifest a kept index references. An unreadable kept build
+          # means the referenced set is unknown, so nothing is deleted.
+          : > referenced.txt
+          while read -r d; do
+            raw="$(docker buildx imagetools inspect --raw "${IMAGE}@${d}")" \
+              || { echo "::error::cannot read kept build ${d}; pruning nothing"; exit 1; }
+            jq -r '.manifests[]?.digest' <<< "$raw" >> referenced.txt
+          done < <(cat kept-builds.txt; tr ' ' '\n' <<< "$PROTECT" | sed '/^$/d')
+          { cat kept-builds.txt referenced.txt; tr ' ' '\n' <<< "$PROTECT"; } | sed '/^$/d' | sort -u > keep.txt
+
+          cutoff="$(date -u -d "-${GRACE_HOURS} hours" +%Y-%m-%dT%H:%M:%SZ)"
+          jq --rawfile keep keep.txt --arg cutoff "$cutoff" --argjson ku "$KEEP_UNTAGGED" '
+            ($keep | split("\n") | map(select(. != ""))) as $k
+            | map({id, digest: .name, created: .created_at, tags: (.metadata.container.tags // [])})
+            | sort_by(.created) | reverse
+            | map(select((.digest as $d | $k | any(. == $d) | not) and .created < $cutoff))
+            | ([.[] | select((.tags | length) > 0)]) + ([.[] | select((.tags | length) == 0)][$ku:])
+            | map(select(any(.tags[]; . == "latest") | not))' versions.json > delete.json
+
+          n="$(jq length delete.json)"
+          {
+            echo ""
+            if [[ "$DRY_RUN" == "true" ]]; then echo "### Prune plan (nothing deleted)"; else echo "### Prune"; fi
+            echo ""
+            echo "| | |"
+            echo "|---|---|"
+            echo "| versions listed | ${total} |"
+            echo "| builds kept | $(wc -l < kept-builds.txt | tr -d ' ') of ${KEEP_VERSIONS} |"
+            echo "| manifests the kept builds reference | $(sort -u referenced.txt | wc -l | tr -d ' ') |"
+            echo "| $([[ "$DRY_RUN" == "true" ]] && echo "would delete" || echo "deleting") | ${n} |"
+            if [[ "$n" -gt 0 ]]; then
+              echo ""
+              echo "| Version | Created | Tags |"
+              echo "|---|---|---|"
+              jq -r '.[] | "| `\(.digest[7:19])` | \(.created) | \(.tags | join(" ")) |"' delete.json
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          [[ "$DRY_RUN" == "true" ]] && exit 0
+          failed=0
+          for id in $(jq -r '.[].id' delete.json); do
+            gh api -X DELETE "${url}/${id}" >/dev/null || { echo "::warning::could not delete version ${id}"; failed=1; }
+          done
+          exit "$failed"
+
+      # A host tracking `latest` fails its next pull if a tag went missing,
+      # and a digest pin fails if a platform image under a kept index was
+      # pruned. Tags are re-pointed at the digests pushed above; a missing
+      # platform image can't be re-pushed from here, so it fails the run.
+      - name: Verify published tags and platform images
+        id: verify
+        if: steps.join.outputs.published == 'true'
+        shell: bash
+        env:
+          INDEX: ${{ steps.join.outputs.digest }}
+          ARCH_TAGS: ${{ steps.join.outputs.arch_tags }}
         run: |
           set -uo pipefail
+          BAD=0
           digest_of() {
             docker buildx imagetools inspect --format '{{json .Manifest}}' "$1" 2>/dev/null | jq -r '.digest // empty'
           }
-          BAD=0
+          # Re-tagging copies an index as is. It would wrap a plain manifest
+          # in a new index, so a wrong arch tag is only reported: the prune
+          # keeps platform images by what the indexes reference, not by tag.
           for t in $TAGS; do
-            GOT="$(digest_of "${IMAGE}:${t}")"
-            if [[ "$GOT" == "$WANT" ]]; then echo "${t}: ok"; continue; fi
-            echo "::warning::${IMAGE}:${t} is '${GOT:-missing}', expected ${WANT}; re-pushing"
-            docker push -q "${IMAGE}:${t}"
-            GOT="$(digest_of "${IMAGE}:${t}")"
-            if [[ "$GOT" != "$WANT" ]]; then
-              echo "::error::${IMAGE}:${t} is still '${GOT:-missing}' after a re-push"
+            got="$(digest_of "${IMAGE}:${t}")"
+            if [[ "$got" == "$INDEX" ]]; then echo "${t}: ok"; continue; fi
+            echo "::warning::${IMAGE}:${t} is '${got:-missing}', expected ${INDEX}; re-tagging"
+            docker buildx imagetools create -t "${IMAGE}:${t}" "${IMAGE}@${INDEX}"
+            got="$(digest_of "${IMAGE}:${t}")"
+            if [[ "$got" != "$INDEX" ]]; then
+              echo "::error::${IMAGE}:${t} is still '${got:-missing}' after re-tagging"
               BAD=1
             fi
           done
-          # After any re-push: a published index would have its platform image
-          # pruned as an untagged version later, breaking digest pins.
-          MT="$(docker buildx imagetools inspect --raw "${IMAGE}@${WANT}" 2>/dev/null | jq -r '.mediaType // empty')"
-          case "$MT" in
-            application/vnd.oci.image.manifest.v1+json|application/vnd.docker.distribution.manifest.v2+json)
-              echo "published a plain image manifest: ok" ;;
-            *)
-              echo "::error::${IMAGE}@${WANT} is '${MT:-unreadable}', not a plain image manifest; the untagged prune will delete its platform image and break pins"
-              BAD=1 ;;
-          esac
+          for pair in $ARCH_TAGS; do
+            t="${pair%%=*}"; want="${pair#*=}"
+            got="$(digest_of "${IMAGE}:${t}")"
+            if [[ "$got" == "$want" ]]; then echo "${t}: ok"
+            else echo "::warning::${IMAGE}:${t} is '${got:-missing}', expected ${want}"; fi
+          done
+
+          # The index holds exactly the platforms this run built.
+          raw="$(docker buildx imagetools inspect --raw "${IMAGE}@${INDEX}")"
+          want="$(jq -r 'map(.platform) | sort | join(",")' <<< "$MATRIX")"
+          got="$(jq -r '[.manifests[]? | "\(.platform.os)/\(.platform.architecture)"] | sort | join(",")' <<< "$raw")"
+          if [[ "$got" == "$want" ]]; then echo "index platforms: ${got}: ok"
+          else echo "::error::${IMAGE}@${INDEX} holds '${got}', expected '${want}'"; BAD=1; fi
+
+          # A real pull of each platform, as a host of that architecture would.
+          for p in $(jq -r '.[].platform' <<< "$MATRIX"); do
+            if docker pull -q --platform "$p" "${IMAGE}@${INDEX}" >/dev/null; then echo "pull ${p}: ok"
+            else echo "::error::${IMAGE}@${INDEX} does not pull for ${p}"; BAD=1; fi
+          done
+
+          # Every platform image of this build and of every kept build still
+          # resolves: the "manifest unknown" check. Indexes from before
+          # multi-arch carry attestation manifests and lost platform images to
+          # the old prune; those only warn.
+          mapfile -t builds < <({ echo "$INDEX"; cat kept-builds.txt 2>/dev/null; } | sed '/^$/d' | sort -u)
+          checked=0
+          for b in "${builds[@]}"; do
+            raw="$(docker buildx imagetools inspect --raw "${IMAGE}@${b}" 2>/dev/null)" || {
+              echo "::error::${IMAGE}@${b} (a kept build) does not resolve"; BAD=1; continue; }
+            legacy="$(jq -r '[.manifests[]? | select(.platform.os == "unknown")] | length > 0' <<< "$raw")"
+            for c in $(jq -r '.manifests[]?.digest' <<< "$raw"); do
+              checked=$((checked + 1))
+              docker buildx imagetools inspect --raw "${IMAGE}@${c}" >/dev/null 2>&1 && continue
+              if [[ "$legacy" == "true" && "$b" != "$INDEX" ]]; then
+                echo "::warning::${IMAGE}@${b} (pre-multi-arch) references ${c}, which is gone"
+              else
+                echo "::error::${IMAGE}@${b} references ${c}, which is gone (manifest unknown)"
+                BAD=1
+              fi
+            done
+          done
+          echo "Checked ${checked} platform image(s) across ${#builds[@]} build(s)."
           exit "$BAD"
 
       # ---------------------------------------------------------------------
       # Alerts. Optional: with no webhook these steps do nothing.
       # ---------------------------------------------------------------------
       - name: Alert - vulnerabilities resolved
-        if: steps.push.outcome == 'success' && steps.diff.outputs.resolved_count != '0'
+        if: steps.join.outputs.published == 'true' && steps.join.outputs.resolved_count != '0'
         shell: bash
         env:
           WEBHOOK: ${{ secrets.discord-webhook }}
-          NAME: ${{ inputs.image-name }}
-          RESOLVED: ${{ steps.diff.outputs.resolved_count }}
-          INTRODUCED: ${{ steps.diff.outputs.introduced_count }}
-          PRIMARY_TAG: ${{ steps.push.outputs.primary_tag }}
+          RESOLVED: ${{ steps.join.outputs.resolved_count }}
+          INTRODUCED: ${{ steps.join.outputs.introduced_count }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -uo pipefail
@@ -653,30 +1027,29 @@ jobs:
           DESC="A rebuild of \`${NAME}\` resolved **${RESOLVED}** vulnerabilities that the previously published image carried. Pull and recreate the container to pick them up."
           [[ "$INTRODUCED" != "0" ]] && DESC="${DESC}"$'\n\n'"${INTRODUCED} new CVE(s) also appeared; see the run summary."
           jq -n --arg title "${NAME} updated: ${RESOLVED} vulnerabilities resolved" \
-                --arg desc "$DESC" --arg url "$RUN_URL" --arg tag "${IMAGE}:${PRIMARY_TAG}" \
+                --arg desc "$DESC" --arg url "$RUN_URL" --arg tag "${IMAGE}:${PRIMARY}" \
                 --arg list "$LIST" --argjson color "$COLOR" \
             '{embeds:[{title:$title, description:$desc, url:$url, color:$color,
                        fields:[{name:"Image", value:("`" + $tag + "`")},
                                {name:"Resolved", value:("```\n" + $list + "\n```")}]}]}' \
           | curl -sS -X POST -H 'Content-Type: application/json' -d @- "$WEBHOOK"
 
-      - name: Alert - build, smoke test, gate or publish failed
+      - name: Alert - publish or verify failed
         if: failure() && github.event_name != 'pull_request'
         shell: bash
         env:
           WEBHOOK: ${{ secrets.discord-webhook }}
-          NAME: ${{ inputs.image-name }}
           VERIFY: ${{ steps.verify.outcome }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -uo pipefail
           [[ -z "$WEBHOOK" ]] && exit 0
           if [[ "$VERIFY" == "failure" ]]; then
-            TITLE="${NAME}: a published tag is missing after the prune"
-            DESC="The image was pushed but a tag could not be confirmed, even after a re-push. Pulls of that tag will fail until it is fixed."
+            TITLE="${NAME}: a published tag or platform image is missing after the prune"
+            DESC="The image was published but a tag or a platform image under a kept build could not be confirmed. Pulls of it, or digest pins to it, will fail until it is fixed. See the run summary."
           else
-            TITLE="${NAME}: build or security gate failed"
-            DESC="Nothing was published. The build or smoke test broke, or the gate found a fixable vulnerability that is not accepted in the trivyignore file. See the run summary."
+            TITLE="${NAME}: publishing the multi-arch index failed"
+            DESC="Every platform passed, but joining them under the published tags failed, so no tag moved. See the run summary."
           fi
           jq -n --arg title "$TITLE" --arg desc "$DESC" --arg url "$RUN_URL" \
             '{embeds:[{title:$title, description:$desc, url:$url, color:15158332}]}' \

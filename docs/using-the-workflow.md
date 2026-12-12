@@ -33,8 +33,11 @@ jobs:
       discord-webhook: ${{ secrets.ALERTS_DISCORD_WEBHOOK }}
 ```
 
-That publishes `ghcr.io/<your-account>/my-app` with the built-in
-`GITHUB_TOKEN`.
+That publishes `ghcr.io/<your-account>/my-app` for `linux/amd64` and
+`linux/arm64` with the built-in `GITHUB_TOKEN`. Each platform builds and is
+scanned on its own native runner (`ubuntu-latest` and `ubuntu-24.04-arm`);
+GitHub's arm64 runners are free for public repositories. If your base image
+has no arm64 build, set `platforms: linux/amd64`.
 
 ## Inputs
 
@@ -44,7 +47,8 @@ That publishes `ghcr.io/<your-account>/my-app` with the built-in
 | `context` | (required) | Build context |
 | `dockerfile` | `<context>/Dockerfile` | |
 | `build-args` | | One `KEY=VALUE` per line |
-| `platform` | `linux/amd64` | One platform (see pipeline.md) |
+| `platforms` | `linux/amd64,linux/arm64` | Comma-separated; one native job each (see pipeline.md) |
+| `platform` | | Deprecated: one platform, replaces `platforms` when set |
 | `registry` | `ghcr.io` | `docker.io` works too |
 | `namespace` | repository owner | |
 | `smoke-test` | | Script run with `IMAGE` set to the candidate |
@@ -57,8 +61,8 @@ That publishes `ghcr.io/<your-account>/my-app` with the built-in
 | `skip-unchanged-nightly` | `true` | |
 | `dhi-login` | `false` | Log in to `dhi.io` first |
 | `prune` | `true` | GHCR only |
-| `keep-versions` | `10` | |
-| `keep-untagged` | `3` | Keep a floor; see pipeline.md |
+| `keep-versions` | `10` | Builds to keep, not GHCR versions; see pipeline.md |
+| `keep-untagged` | `3` | Untagged versions no kept build references, kept anyway |
 
 ## Secrets
 
@@ -70,12 +74,14 @@ That publishes `ghcr.io/<your-account>/my-app` with the built-in
 
 ## Outputs
 
-`image`, `digest` (empty when nothing was published), `published`
-(`'true'`/`'false'`) and `resolved-count`.
+`image`, `digest` (of the multi-arch index; empty when nothing was published),
+`published` (`'true'`/`'false'`) and `resolved-count` (across platforms).
 
 ## Writing a smoke test
 
-The script gets `IMAGE` and must exit non-zero if anything is wrong. Check
+The script gets `IMAGE` and must exit non-zero if anything is wrong. It runs
+once per platform, on that platform's runner, so any helper images it starts
+need that platform too. Check
 that the image works, not that it starts: send it a request, run a query,
 read a config it generates. Then check the hardening you care about, so a
 base-image change can't quietly undo it: the user it runs as, tools that
