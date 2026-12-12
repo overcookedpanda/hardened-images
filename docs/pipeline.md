@@ -6,10 +6,46 @@ most of which came from something going wrong.
 
 ## The image that is pushed is the image that was scanned
 
-The image is built once, loaded into the runner's Docker, smoke-tested,
+Each image is built once, loaded into the runner's Docker, smoke-tested,
 scanned, and only then tagged and pushed. Nothing is rebuilt between the scan
-and the push. That is also why the workflow builds a single platform: a
-multi-platform build can't be loaded and scanned locally before it is pushed.
+and the push.
+
+## One job per platform, on a native runner
+
+A multi-platform `docker build` can't be loaded and scanned locally before it
+is pushed, so each platform gets its own job: `linux/amd64` on
+`ubuntu-latest`, `linux/arm64` on `ubuntu-24.04-arm`. Nothing runs under QEMU,
+so the arm64 smoke test exercises a real arm64 image on arm64 hardware, and
+the job refuses to build if the runner's architecture doesn't match. (GitHub's
+arm64 runners are free for public repositories.)
+
+Each platform job runs the whole chain on its own: build, smoke test, report,
+gate, diff, and a push of a plain image manifest (`--provenance=false
+--sbom=false`) under its own **arch tag**, `sha-<12>-amd64` or
+`<YYYYMMDD>-arm64`. The arch tag is not what anyone pulls; nothing people pull
+moves until the publish job runs.
+
+The `platforms` input (default `linux/amd64,linux/arm64`) lets an image drop
+a platform, for a base with no arm64 build.
+
+## Joining the platforms
+
+The publish job runs only after every platform job passed. It creates the
+real tags (`sha-<12>` or the date, `latest`, and any `extra-tags`) with
+`docker buildx imagetools create` from the arch images, by digest. The result
+is one OCI index that references each platform's plain manifest. If any
+platform fails its build, smoke test or gate, no tag moves, even if the other
+platform already pushed its arch tag (that orphan is pruned later).
+
+The index digest is the one `imagetools create` reports, and each arch image's
+digest is the one its own push reports. Neither is read back from a tag,
+because another run for the same commit can push the same tag.
+
+Only one publish job runs at a time for each image. Two runs' joins, prunes
+and verifies must not interleave: one could prune a platform image the other
+is about to put in its index, or put a tag back over the other's. While one
+publish runs, GitHub keeps one more waiting and cancels an older waiting one;
+the newer run publishes, and the cancelled run's arch tags are pruned later.
 
 ## The gate blocks only on findings you can act on
 
@@ -52,10 +88,23 @@ of those would push a new version every night, and with a 10-version prune
 window, a week and a half of history would be gone.
 
 So on scheduled runs the workflow lists every package in the candidate and in
-the published `latest` (from Trivy, which also sees vendored binaries and
-works on images with no package manager) and skips the push when the lists
-match. Pushes and manual runs always publish: a changed entrypoint script
-changes the image without changing a package.
+the published `latest` for that platform (from Trivy, which also sees vendored
+binaries and works on images with no package manager) and skips the push when
+the lists match. Pushes and manual runs always publish: a changed entrypoint
+script changes the image without changing a package.
+
+The decision is per platform. If only arm64's packages changed overnight, the
+new index takes the new arm64 image and the amd64 image already under
+`latest`, and the prune keeps that amd64 image for as long as any kept index
+references it. If no platform changed, nothing is published, unless the
+platforms under `latest` differ from the ones the run builds (a caller just
+set `platforms: linux/amd64`, say). Then the run publishes an index of the
+selected platforms' current images, so the opt-out takes effect.
+
+The reused image is the one under `latest` when the publish job runs, not
+when the build started, so a run that waited never steps a platform back to
+an older image. The join checks that every image it references still exists
+before it creates the index.
 
 ## Alerts fire only when CVEs were resolved
 
@@ -64,6 +113,8 @@ CVE IDs between the candidate and the published image (per CVE, not per
 package row, so one CVE in seven util-linux packages is one line), and the
 alert fires only when the new image resolves something. Every alert carries a
 concrete reason to pull. Its colour follows the highest resolved severity.
+Each CVE in it names the platforms it was fixed on, because a fix that landed
+only on arm64 is no reason to restart an amd64 host.
 
 ## Tags
 
@@ -72,36 +123,58 @@ concrete reason to pull. Its colour follows the highest resolved severity.
   newer packages, so reusing `sha-<commit>` would overwrite it daily and stop
   it meaning "the build of that commit".
 - `latest` and any `extra-tags` move on every publish.
+- Each platform image of a build is also tagged `<sha-or-date>-<arch>`. These
+  stay tagged for as long as the build is kept.
 
-## Pruning, and the three traps in it
+All of them but the arch tags point at the multi-arch index.
 
-On GHCR, the workflow prunes untagged versions (leftovers from retagging)
-down to `keep-untagged`, then all versions down to `keep-versions`. Both keep
-the newest N, and the image just pushed is the newest. Three traps in
-`actions/delete-package-versions`:
+## Pruning, and the traps in it
 
-- The packages API can list a version pushed seconds ago **with no tags
-  yet**. With `keep-untagged: 0`, the untagged prune then deletes the image
-  it just published, `latest` included. That happened. Keep a floor.
-- `ignore-versions` matches the version *name*, which for a container is its
-  digest, not its tag. `^latest$` never matches anything, so it protects
-  nothing and isn't used.
-- **An index's platform images are untagged versions.** `docker build`
-  attaches a provenance attestation by default, so the push is an OCI index
-  whose amd64 image is a separate, untagged GHCR version. The untagged prune
-  keeps only the newest `keep-untagged` of those, so it deleted the images
-  under every older date tag while the tags and indexes stayed: a pin to a
-  build from two nights before failed with `manifest unknown` (ForgeDB's
-  acme-companion pin, 2026-12-04). Builds now use `--provenance=false
-  --sbom=false`, so each build is one plain manifest kept by its own tag, and
-  the verify step fails if an index is ever published again.
+GHCR counts every manifest as a version: a multi-arch build is three (the
+index and two platform images), and only the index carries the tags people
+pull. Pruning by version count or by "untagged" therefore deletes platform
+images from under indexes that are still tagged, and a digest pin to such an
+index then fails with `manifest unknown`. That happened with the old
+attestation indexes (ForgeDB's acme-companion pin, 2026-12-04), and is why
+#7 went to plain single-platform manifests for a while.
+
+So the prune is index-aware, and written out in the workflow rather than
+using `actions/delete-package-versions`:
+
+- A **build** is a version that carries a tag other than an arch tag: the
+  index of a multi-arch build, or the plain manifest of a build from before
+  multi-arch. `keep-versions` counts builds, newest first, so the default of
+  10 keeps ten builds however many GHCR versions they take up. The build
+  holding `latest` or any tag of the current run is always kept.
+- Every manifest a kept index references is kept, whatever its own tags say.
+  That covers the platform images, and an older image that a nightly run
+  reused for an unchanged platform.
+- Everything else goes, with three exceptions: anything the current run
+  pushed or referenced (the packages API can list a version pushed seconds
+  ago with no tags yet; this used to delete `latest`), anything created in
+  the last six hours (another run's arch images still waiting for their
+  index), and the newest `keep-untagged` untagged versions.
+- If a kept index can't be read, the referenced set is unknown, and nothing
+  is deleted.
+- `ignore-versions` in `actions/delete-package-versions` matched the version
+  *name*, which for a container is its digest, not its tag, so `^latest$`
+  never protected anything. The prune here works from tags and references.
+
+On pull requests, the prune only writes what it would delete to the run
+summary.
 
 ## Verify after pruning
 
 The last step reads each pushed tag back from the registry and compares the
-digest. A missing or wrong tag is re-pushed from the local image (its layers
-are still on the runner); only if that fails too does the step fail and alert.
-A host that tracks `latest` would otherwise fail its next pull.
+digest. A missing or wrong index tag is re-pointed at the index; an arch tag
+that moved is reported. Then it checks the index holds exactly the platforms
+that were built, pulls each platform from it as a host of that architecture
+would, and reads every platform image referenced by every kept build. Any of
+those that is gone (`manifest unknown`) fails the run and alerts, because a
+digest pin to that build no longer pulls. Indexes from before multi-arch,
+which already lost platform images to the old prune, only warn. If the prune
+could not list the package's versions, the kept builds are unknown, so the
+run warns that only this build's platform images were checked.
 
 ## Smoke tests
 
@@ -124,7 +197,8 @@ A scan says nothing about whether the image still works. Each image has a
   what is installed.
 
 All four check that `docker stop` finishes well inside the 10 second kill,
-which catches a PID 1 that ignores SIGTERM.
+which catches a PID 1 that ignores SIGTERM. Each smoke test runs once per
+platform, on that platform's runner.
 
 ## Supply chain
 
