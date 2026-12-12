@@ -167,6 +167,9 @@ on:
         description: 'CVEs the new image resolved against the previously published one, across platforms'
         value: ${{ jobs.publish.outputs.resolved-count }}
 
+# Each job asks for what it needs.
+permissions: {}
+
 jobs:
   # -------------------------------------------------------------------------
   # Resolve once what every other job must agree on: the image name, whether
@@ -458,24 +461,6 @@ jobs:
           } >> "$out"
           exit 0
 
-      # An artifact rather than a SARIF upload: on a private repository Code
-      # Scanning needs GitHub Advanced Security, and upload-sarif fails hard
-      # without it. On a public repository you can add the SARIF upload (and
-      # `security-events: write`) after the gate.
-      # An artifact rather than a SARIF upload: on a private repository Code
-      # Scanning needs GitHub Advanced Security, and upload-sarif fails hard
-      # without it. On a public repository you can add the SARIF upload (and
-      # `security-events: write`) after the gate.
-      - name: Archive Trivy report
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: trivy-${{ inputs.image-name }}-${{ matrix.arch }}-${{ github.run_id }}
-          path: trivy.txt
-          retention-days: 30
-          if-no-files-found: ignore
-          overwrite: true
-
       # ---------------------------------------------------------------------
       # Gate: fails the build. Only fixable findings block (--ignore-unfixed):
       # a rebuild should already have pulled those fixes in, so a hit means
@@ -509,6 +494,21 @@ jobs:
           [[ -n "$OS_SEV" ]] && gate os "$OS_SEV"
           [[ -n "$LIB_SEV" ]] && gate library "$LIB_SEV"
           echo "Gate passed."
+
+      # After the gate, so a failed upload can't skip it; `always()` keeps the
+      # report of a failed gate. An artifact rather than a SARIF upload: on a
+      # private repository Code Scanning needs GitHub Advanced Security, and
+      # upload-sarif fails hard without it. On a public repository you can add
+      # the SARIF upload (and `security-events: write`) here.
+      - name: Archive Trivy report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: trivy-${{ inputs.image-name }}-${{ matrix.arch }}-${{ github.run_id }}
+          path: trivy.txt
+          retention-days: 30
+          if-no-files-found: ignore
+          overwrite: true
 
 
       # ---------------------------------------------------------------------
@@ -641,8 +641,19 @@ jobs:
         run: |
           set -euo pipefail
           docker tag "$CANDIDATE" "${IMAGE}:${ARCH_TAG}"
-          docker push -q "${IMAGE}:${ARCH_TAG}"
-          DIGEST="$(docker buildx imagetools inspect --format '{{json .Manifest}}' "${IMAGE}:${ARCH_TAG}" | jq -r '.digest // empty')"
+          # The digest comes from this push, not from reading the tag back:
+          # another run for the same commit can push the same arch tag.
+          out="$(docker push "${IMAGE}:${ARCH_TAG}")"
+          echo "$out" | tail -n 1
+          DIGEST="$(grep -oE 'digest: sha256:[0-9a-f]{64}' <<< "$out" | tail -n 1 | cut -d' ' -f2 || true)"
+          if [[ -z "$DIGEST" ]]; then
+            DIGEST="$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "${IMAGE}:${ARCH_TAG}" \
+              | grep -F "${IMAGE}@" | head -n 1 | cut -d@ -f2 || true)"
+          fi
+          [[ -n "$DIGEST" ]] || { echo "::error::could not read the digest of the ${IMAGE}:${ARCH_TAG} push"; exit 1; }
+          TAGGED="$(docker buildx imagetools inspect --format '{{json .Manifest}}' "${IMAGE}:${ARCH_TAG}" | jq -r '.digest // empty')"
+          [[ "$TAGGED" == "$DIGEST" ]] \
+            || echo "::warning::${IMAGE}:${ARCH_TAG} now points at ${TAGGED:-nothing}, not this run's ${DIGEST}; another run pushed it. This run publishes its own."
           MT="$(docker buildx imagetools inspect --raw "${IMAGE}@${DIGEST}" | jq -r '.mediaType // empty')"
           # The publish job's index must point at plain image manifests: an
           # index here would bring back untagged platform images.
@@ -709,10 +720,14 @@ jobs:
     needs: [ prepare, build ]
     runs-on: ubuntu-latest
     permissions:
-      contents: read
       packages: write   # create the index tags, prune old versions
+    # One publish at a time per image: the join, prune and verify of two runs
+    # must not interleave, or one could prune a platform image the other is
+    # about to reference, or put a tag back over the other's. GitHub keeps
+    # one waiting run per group and cancels an older waiting one; that run's
+    # arch tags are pruned later and the newer run publishes.
     concurrency:
-      group: publish-${{ inputs.image-name }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+      group: publish-${{ inputs.image-name }}${{ github.event_name == 'pull_request' && format('-{0}', github.ref) || '' }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     outputs:
       digest: ${{ steps.join.outputs.digest }}
@@ -735,7 +750,7 @@ jobs:
           path: results
 
       - name: Log in to the registry
-        if: env.PUSH == 'true' || env.PRUNE == 'true'
+        if: env.PUSH == 'true' || (env.PRUNE == 'true' && github.event_name == 'pull_request')
         shell: bash
         env:
           REGISTRY: ${{ inputs.registry }}
@@ -755,9 +770,9 @@ jobs:
 
       # A platform that changed this run contributes its new arch image. On a
       # nightly run, a platform whose packages did not change contributes the
-      # image already published for it, so one changed platform still
-      # publishes. The prune keeps that older image for as long as a kept
-      # index references it.
+      # image published for it under `latest`, so one changed platform still
+      # publishes. The prune keeps that image for as long as a kept index
+      # references it.
       - name: Join the platform images into the index
         id: join
         if: env.PUSH == 'true'
@@ -767,8 +782,16 @@ jobs:
         run: |
           set -euo pipefail
           sources=(); own=(); arch_tags=(); rows=(); pushed_any=false
-          : > resolved.txt
-          : > introduced.txt
+          : > resolved-by-arch.txt
+          : > introduced-by-arch.txt
+          # os/arch, without a variant, as the index and the matrix both say it.
+          norm='map(split("/")[:2] | join("/")) | sort | join(",")'
+          LATEST_RAW="$(docker buildx imagetools inspect --raw "${IMAGE}:latest" 2>/dev/null || true)"
+          latest_child() {  # $1 os/arch: that platform's image under latest now
+            [[ -n "$LATEST_RAW" ]] || return 0
+            jq -r --arg p "$1" '[.manifests[]? | select("\(.platform.os)/\(.platform.architecture)" == $p)][0].digest // empty' \
+              <<< "$LATEST_RAW" 2>/dev/null || true
+          }
           mapfile -t arches < <(jq -r '.[].arch' <<< "$MATRIX")
           for a in "${arches[@]}"; do
             dir="results/result-${NAME}-${a}-${RUN_ID}"
@@ -777,33 +800,66 @@ jobs:
             platform="$(jq -r .platform <<< "$r")"
             if [[ "$(jq -r .pushed <<< "$r")" == "true" ]]; then
               d="$(jq -r .digest <<< "$r")"
-              sources+=("${IMAGE}@${d}"); own+=("$d")
               arch_tags+=("$(jq -r .tag <<< "$r")=${d}")
               rows+=("| ${platform} | \`${d}\` | new, as \`$(jq -r .tag <<< "$r")\` |")
               pushed_any=true
-              cat "$dir/resolved.txt" >> resolved.txt 2>/dev/null || true
-              cat "$dir/introduced.txt" >> introduced.txt 2>/dev/null || true
+              # Which platform each CVE changed on: a fix on arm64 alone is
+              # no reason for an amd64 host to pull.
+              for f in resolved introduced; do
+                if [[ -f "$dir/$f.txt" ]]; then sed "/^$/d; s/\$/|${a}/" "$dir/$f.txt" >> "$f-by-arch.txt"; fi
+              done
             else
               d="$(jq -r .prev_digest <<< "$r")"
+              now="$(latest_child "$(cut -d/ -f1-2 <<< "$platform")")"
+              if [[ -n "$now" && "$now" != "$d" ]]; then
+                # Another run published since this one's build read `latest`.
+                # Keep its image rather than step this platform back.
+                rows+=("| ${platform} | \`${now}\` | unchanged, reused from \`latest\` (moved during this run) |")
+                d="$now"
+              else
+                rows+=("| ${platform} | \`${d}\` | unchanged, reused from \`latest\` |")
+              fi
               [[ -n "$d" ]] || { echo "::error::${platform} pushed nothing and has no published image to reuse"; exit 1; }
-              sources+=("${IMAGE}@${d}"); own+=("$d")
-              rows+=("| ${platform} | \`${d}\` | unchanged, reused from \`latest\` |")
             fi
+            sources+=("${IMAGE}@${d}"); own+=("$d")
           done
-          sort -u -o resolved.txt resolved.txt
-          sort -u -o introduced.txt introduced.txt
+          # A source must still exist: a reused image can only be gone if a
+          # prune removed it, and the index would then not pull.
+          for src in "${sources[@]}"; do
+            docker buildx imagetools inspect --raw "$src" >/dev/null 2>&1 \
+              || { echo "::error::${src} is gone; nothing published. Run the workflow again."; exit 1; }
+          done
+          # "CVE|SEVERITY|amd64, arm64"
+          for f in resolved introduced; do
+            awk -F'|' '{k=$1"|"$2; if (k in a) a[k]=a[k]", "$3; else a[k]=$3} END {for (k in a) print k"|"a[k]}' \
+              "$f-by-arch.txt" | sort > "$f.txt"
+          done
 
           if [[ "$pushed_any" != "true" ]]; then
-            echo "published=false" >> "$GITHUB_OUTPUT"
-            echo "Nightly rebuild produced an identical package set on every platform; nothing published." >> "$GITHUB_STEP_SUMMARY"
-            exit 0
+            want="$(jq -r "map(.platform) | ${norm}" <<< "$MATRIX")"
+            have=""
+            if [[ -n "$LATEST_RAW" ]]; then
+              have="$(jq -r "[.manifests[]? | select(.platform.os != \"unknown\") | \"\(.platform.os)/\(.platform.architecture)\"] | ${norm}" \
+                <<< "$LATEST_RAW" 2>/dev/null || true)"
+            fi
+            if [[ "$have" == "$want" ]]; then
+              echo "published=false" >> "$GITHUB_OUTPUT"
+              echo "Nightly rebuild produced an identical package set on every platform; nothing published." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            echo "No package changed, but \`latest\` holds '${have:-no index}' and this run builds '${want}': publishing the selected platforms." >> "$GITHUB_STEP_SUMMARY"
           fi
 
           tag_args=()
           for t in $TAGS; do tag_args+=(-t "${IMAGE}:${t}"); done
-          docker buildx imagetools create "${tag_args[@]}" "${sources[@]}"
-          INDEX="$(docker buildx imagetools inspect --format '{{json .Manifest}}' "${IMAGE}:${PRIMARY}" | jq -r '.digest // empty')"
-          [[ -n "$INDEX" ]] || { echo "::error::could not read back ${IMAGE}:${PRIMARY}"; exit 1; }
+          docker buildx imagetools create --metadata-file create.json "${tag_args[@]}" "${sources[@]}"
+          # The digest this create pushed, not a read-back of a tag.
+          INDEX="$(jq -r '."containerimage.digest" // .["containerimage.descriptor"].digest // empty' create.json 2>/dev/null || true)"
+          if [[ -z "$INDEX" ]]; then
+            echo "::warning::imagetools create reported no digest; reading ${IMAGE}:${PRIMARY} back"
+            INDEX="$(docker buildx imagetools inspect --format '{{json .Manifest}}' "${IMAGE}:${PRIMARY}" | jq -r '.digest // empty')"
+          fi
+          [[ -n "$INDEX" ]] || { echo "::error::could not read the digest of ${IMAGE}:${PRIMARY}"; exit 1; }
           {
             echo "published=true"
             echo "digest=${INDEX}"
@@ -858,7 +914,7 @@ jobs:
           GRACE_HOURS: '6'
         run: |
           set -euo pipefail
-          : > kept-builds.txt
+          rm -f kept-builds.txt
           owner="${IMAGE#*/}"; owner="${owner%%/*}"
           if [[ "$(gh api "users/${owner}" --jq .type)" == "Organization" ]]; then
             url="orgs/${owner}/packages/container/${NAME}/versions"
@@ -881,7 +937,10 @@ jobs:
             | ($runtags | split(" ") | map(select(. != ""))) as $rt
             | [.[] | select((.tags | length) > 0 and any(.tags[]; test($re) | not))] as $builds
             | ($builds[:$keep] + [$builds[] | select(any(.tags[]; . as $t | $rt | any(. == $t)))])
-            | map(.digest) | unique[]' versions.json > kept-builds.txt
+            | map(.digest) | unique[]' versions.json > kept-builds.tmp
+          # Only a listing that succeeded says which builds are kept; the
+          # verify step checks those.
+          mv kept-builds.tmp kept-builds.txt
 
           # Every manifest a kept index references. An unreadable kept build
           # means the referenced set is unknown, so nothing is deleted.
@@ -940,6 +999,7 @@ jobs:
         env:
           INDEX: ${{ steps.join.outputs.digest }}
           ARCH_TAGS: ${{ steps.join.outputs.arch_tags }}
+          PRUNE_OUTCOME: ${{ steps.prune.outcome }}
         run: |
           set -uo pipefail
           BAD=0
@@ -969,7 +1029,7 @@ jobs:
 
           # The index holds exactly the platforms this run built.
           raw="$(docker buildx imagetools inspect --raw "${IMAGE}@${INDEX}")"
-          want="$(jq -r 'map(.platform) | sort | join(",")' <<< "$MATRIX")"
+          want="$(jq -r 'map(.platform | split("/")[:2] | join("/")) | sort | join(",")' <<< "$MATRIX")"
           got="$(jq -r '[.manifests[]? | "\(.platform.os)/\(.platform.architecture)"] | sort | join(",")' <<< "$raw")"
           if [[ "$got" == "$want" ]]; then echo "index platforms: ${got}: ok"
           else echo "::error::${IMAGE}@${INDEX} holds '${got}', expected '${want}'"; BAD=1; fi
@@ -984,6 +1044,13 @@ jobs:
           # resolves: the "manifest unknown" check. Indexes from before
           # multi-arch carry attestation manifests and lost platform images to
           # the old prune; those only warn.
+          if [[ ! -f kept-builds.txt ]]; then
+            if [[ "$PRUNE_OUTCOME" == "skipped" ]]; then
+              echo "No prune ran, so only this build's platform images are checked."
+            else
+              echo "::warning::The prune could not list the package's versions, so the kept builds were not checked; only this build's platform images were."
+            fi
+          fi
           mapfile -t builds < <({ echo "$INDEX"; cat kept-builds.txt 2>/dev/null; } | sed '/^$/d' | sort -u)
           checked=0
           for b in "${builds[@]}"; do
@@ -1023,9 +1090,10 @@ jobs:
           if grep -q '|CRITICAL' resolved.txt; then COLOR=15158332
           elif grep -q '|HIGH' resolved.txt; then COLOR=15105570
           else COLOR=3066993; fi
-          LIST=$(sed 's/|/  -  /' resolved.txt | head -20)
+          # One line per CVE, with the platforms it was fixed on.
+          LIST=$(awk -F'|' '{print $1"  -  "$2"  ("$3")"}' resolved.txt | head -20)
           (( RESOLVED > 20 )) && LIST="${LIST}"$'\n'"... and $(( RESOLVED - 20 )) more"
-          DESC="A rebuild of \`${NAME}\` resolved **${RESOLVED}** vulnerabilities that the previously published image carried. Pull and recreate the container to pick them up."
+          DESC="A rebuild of \`${NAME}\` resolved **${RESOLVED}** vulnerabilities that the previously published image carried, on the platforms named with each. Pull and recreate the container on those platforms to pick them up."
           [[ "$INTRODUCED" != "0" ]] && DESC="${DESC}"$'\n\n'"${INTRODUCED} new CVE(s) also appeared; see the run summary."
           jq -n --arg title "${NAME} updated: ${RESOLVED} vulnerabilities resolved" \
                 --arg desc "$DESC" --arg url "$RUN_URL" --arg tag "${IMAGE}:${PRIMARY}" \

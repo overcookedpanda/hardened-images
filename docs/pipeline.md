@@ -37,6 +37,16 @@ is one OCI index that references each platform's plain manifest. If any
 platform fails its build, smoke test or gate, no tag moves, even if the other
 platform already pushed its arch tag (that orphan is pruned later).
 
+The index digest is the one `imagetools create` reports, and each arch image's
+digest is the one its own push reports. Neither is read back from a tag,
+because another run for the same commit can push the same tag.
+
+Only one publish job runs at a time for each image. Two runs' joins, prunes
+and verifies must not interleave: one could prune a platform image the other
+is about to put in its index, or put a tag back over the other's. While one
+publish runs, GitHub keeps one more waiting and cancels an older waiting one;
+the newer run publishes, and the cancelled run's arch tags are pruned later.
+
 ## The gate blocks only on findings you can act on
 
 The gate runs Trivy with `--ignore-unfixed`. A finding with a fix available
@@ -86,7 +96,15 @@ script changes the image without changing a package.
 The decision is per platform. If only arm64's packages changed overnight, the
 new index takes the new arm64 image and the amd64 image already under
 `latest`, and the prune keeps that amd64 image for as long as any kept index
-references it. If no platform changed, nothing is published.
+references it. If no platform changed, nothing is published, unless the
+platforms under `latest` differ from the ones the run builds (a caller just
+set `platforms: linux/amd64`, say). Then the run publishes an index of the
+selected platforms' current images, so the opt-out takes effect.
+
+The reused image is the one under `latest` when the publish job runs, not
+when the build started, so a run that waited never steps a platform back to
+an older image. The join checks that every image it references still exists
+before it creates the index.
 
 ## Alerts fire only when CVEs were resolved
 
@@ -95,6 +113,8 @@ CVE IDs between the candidate and the published image (per CVE, not per
 package row, so one CVE in seven util-linux packages is one line), and the
 alert fires only when the new image resolves something. Every alert carries a
 concrete reason to pull. Its colour follows the highest resolved severity.
+Each CVE in it names the platforms it was fixed on, because a fix that landed
+only on arm64 is no reason to restart an amd64 host.
 
 ## Tags
 
@@ -152,7 +172,9 @@ that were built, pulls each platform from it as a host of that architecture
 would, and reads every platform image referenced by every kept build. Any of
 those that is gone (`manifest unknown`) fails the run and alerts, because a
 digest pin to that build no longer pulls. Indexes from before multi-arch,
-which already lost platform images to the old prune, only warn.
+which already lost platform images to the old prune, only warn. If the prune
+could not list the package's versions, the kept builds are unknown, so the
+run warns that only this build's platform images were checked.
 
 ## Smoke tests
 
