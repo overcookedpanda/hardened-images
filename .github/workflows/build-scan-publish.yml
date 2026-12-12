@@ -919,7 +919,8 @@ jobs:
               echo "|---|---|---|"
               jq -r '.[] | "| `\(.digest[7:19])` | \(.created) | \(.tags | join(" ")) |"' delete.json
             fi
-          } >> "$GITHUB_STEP_SUMMARY"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "Kept builds:"; sed 's/^/  /' kept-builds.txt
 
           [[ "$DRY_RUN" == "true" ]] && exit 0
           failed=0
