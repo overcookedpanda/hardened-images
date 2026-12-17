@@ -14,7 +14,8 @@
 #     and Python tasks, with `airflow dags test`;
 #   * `airflow db migrate` works against a real Postgres metadata database;
 #   * webserver and scheduler come up and /health reports both healthy;
-#   * `docker stop` shuts them down well inside the 10 s kill.
+#   * once they have settled, `docker stop` shuts them down well inside the
+#     10 s kill.
 set -euo pipefail
 IMG="${IMAGE:?set IMAGE to the image to test}"
 SUFFIX="$$"
@@ -158,7 +159,14 @@ docker run -d --name "$AF" --network "$NET" \
   -v "$DAGS:/opt/airflow/dags:ro" \
   "$IMG" bash -c 'airflow scheduler & exec airflow webserver -p 8080' >/dev/null
 
+# The webserver syncs its roles before gunicorn starts, so the first healthy
+# /health can come while gunicorn's workers are still booting. A SIGTERM in
+# that second can leave gunicorn waiting past the 10 s kill (seen once on the
+# arm64 runner), which says nothing about how a running image stops. So the
+# shutdown check below waits until /health has stayed healthy for 4 polls in a
+# row, about 9 s.
 HEALTH=""
+ok=0
 for i in $(seq 1 60); do
   [[ "$(docker inspect -f '{{.State.Running}}' "$AF")" == true ]] || fail "airflow container exited"
   HEALTH="$(docker exec "$AF" python -c '
@@ -166,8 +174,14 @@ import json, urllib.request
 h = json.load(urllib.request.urlopen("http://127.0.0.1:8080/health", timeout=5))
 print(h["metadatabase"]["status"], h["scheduler"]["status"])
 ' 2>/dev/null || true)"
-  [[ "$HEALTH" == "healthy healthy" ]] && { echo "healthy after ~$(( i * 3 ))s"; break; }
-  (( i == 60 )) && fail "/health not healthy after 180s (last: ${HEALTH:-no answer})"
+  if [[ "$HEALTH" == "healthy healthy" ]]; then
+    ok=$(( ok + 1 ))
+    (( ok == 1 )) && echo "healthy after ~$(( i * 3 ))s"
+    (( ok == 4 )) && { echo "still healthy after ~$(( i * 3 ))s"; break; }
+  else
+    ok=0
+  fi
+  (( i == 60 )) && fail "/health not steadily healthy after 180s (last: ${HEALTH:-no answer})"
   sleep 3
 done
 
