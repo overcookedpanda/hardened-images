@@ -10,7 +10,7 @@
 // Once upstream releases require these or newer, the floors are redundant.
 module hardened-nginx-proxy/tools
 
-go 1.25.5
+go 1.26.0
 
 tool (
 	github.com/nginx-proxy/docker-gen/cmd/docker-gen
@@ -43,7 +43,7 @@ require (
 	github.com/moby/sys/userns v0.1.0 // indirect
 	github.com/moby/term v0.5.2 // indirect
 	github.com/nginx-proxy/docker-gen v0.0.0-20260711084634-497e50d07d3a // indirect
-	github.com/nginx-proxy/forego v0.18.8 // indirect
+	github.com/nginx-proxy/forego v0.18.9 // indirect
 	github.com/opencontainers/go-digest v1.0.0 // indirect
 	github.com/opencontainers/image-spec v1.1.1 // indirect
 	github.com/shopspring/decimal v1.4.0 // indirect
@@ -52,6 +52,6 @@ require (
 	github.com/subosito/gotenv v1.6.0 // indirect
 	golang.org/x/crypto v0.55.0 // indirect
 	golang.org/x/sys v0.47.0 // indirect
-	golang.org/x/text v0.41.0 // indirect
+	golang.org/x/text v0.44.0 // indirect
 	gopkg.in/yaml.v3 v3.0.1 // indirect
 )
