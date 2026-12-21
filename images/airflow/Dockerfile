@@ -108,4 +108,19 @@ RUN install -D -m 0644 -o root -g root /tmp/constraints.txt /opt/hardened-airflo
     rm -f /tmp/constraints.txt /tmp/constraints-upstream.txt /tmp/merge-constraints.py
 USER airflow
 
+# Gunicorn gives its webserver workers 5 s to exit after SIGTERM, not 30 s.
+# Gunicorn 25 added a control socket served by a thread in the master, and the
+# webserver preloads the Flask app in that master before forking workers. On
+# the arm64 runner a worker now and then logs "Worker exiting" on SIGTERM and
+# never exits, and the master waits for it for its default 30 s graceful
+# timeout, well past `docker stop`'s 10 s and close to Kubernetes' 30 s.
+# * --no-control-socket: Airflow doesn't use the socket (it manages workers
+#   with signals), so the master stays single-threaded when it forks.
+# * --graceful-timeout 5: however a worker gets stuck, the master SIGKILLs
+#   it after a 5 s grace period, reaps it and exits on its own, well inside
+#   docker stop's 10 s, instead of being killed itself. The 5 s bounds the
+#   wait for workers; killing, reaping and the master's exit add a little.
+# Command-line flags win over this variable, and setting it replaces it.
+ENV GUNICORN_CMD_ARGS="--no-control-socket --graceful-timeout 5"
+
 WORKDIR /opt/airflow
