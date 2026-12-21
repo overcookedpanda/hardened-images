@@ -188,7 +188,8 @@ done
 echo "== clean shutdown"
 # dumb-init is PID 1 and forwards SIGTERM to the process group; a SIGKILL at
 # the 10 s mark (exit 137) means something ignored it.
-[[ "$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$IMG")" == *'GUNICORN_CMD_ARGS=--no-control-socket --graceful-timeout 5'* ]] \
+docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$IMG" \
+  | grep -Fx -- 'GUNICORN_CMD_ARGS=--no-control-socket --graceful-timeout 5' >/dev/null \
   || fail "GUNICORN_CMD_ARGS no longer bounds gunicorn's shutdown"
 start=$SECONDS
 docker stop -t 10 "$AF" >/dev/null
