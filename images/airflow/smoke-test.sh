@@ -160,11 +160,11 @@ docker run -d --name "$AF" --network "$NET" \
   "$IMG" bash -c 'airflow scheduler & exec airflow webserver -p 8080' >/dev/null
 
 # The webserver syncs its roles before gunicorn starts, so the first healthy
-# /health can come while gunicorn's workers are still booting. A SIGTERM in
-# that second can leave gunicorn waiting past the 10 s kill (seen once on the
-# arm64 runner), which says nothing about how a running image stops. So the
-# shutdown check below waits until /health has stayed healthy for 4 polls in a
-# row, about 9 s.
+# /health can come while gunicorn's workers are still booting. So the shutdown
+# check below waits until /health has stayed healthy for 4 polls in a row,
+# about 9 s, and tests how a running image stops. (A gunicorn worker that hung
+# on exit also failed this check after a settled start; the image's
+# GUNICORN_CMD_ARGS bounds that, see the Dockerfile.)
 HEALTH=""
 ok=0
 for i in $(seq 1 60); do
@@ -188,6 +188,9 @@ done
 echo "== clean shutdown"
 # dumb-init is PID 1 and forwards SIGTERM to the process group; a SIGKILL at
 # the 10 s mark (exit 137) means something ignored it.
+docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$IMG" \
+  | grep -Fx -- 'GUNICORN_CMD_ARGS=--no-control-socket --graceful-timeout 5' >/dev/null \
+  || fail "GUNICORN_CMD_ARGS no longer bounds gunicorn's shutdown"
 start=$SECONDS
 docker stop -t 10 "$AF" >/dev/null
 took=$(( SECONDS - start ))
