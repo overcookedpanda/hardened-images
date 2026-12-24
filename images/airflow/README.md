@@ -33,6 +33,7 @@ line; the full list is in each run's report). Tags: `sha-<12>`,
 | Python packages | `postgres` and `statsd` extras added (the slim image can't reach a Postgres metadata database), all pinned to Airflow's constraints, plus security pins for PyJWT, anyio and certifi above the constraints |
 | Constraints | `/opt/hardened-airflow/constraints.txt` pins what the image has, for derived images (see below) |
 | User | `airflow` (uid 50000, gid 0), as upstream; an arbitrary uid with gid 0 still works |
+| Gunicorn | `GUNICORN_CMD_ARGS="--no-control-socket --graceful-timeout 5"`: on SIGTERM, the webserver's workers get a 5 s grace period instead of 30 s, after which gunicorn kills any that hang and exits, so the webserver stops well inside `docker stop`'s 10 s. Set the variable yourself to change it |
 
 The entrypoint, `AIRFLOW_HOME` (`/opt/airflow`) and every `AIRFLOW__*` and
 `_AIRFLOW_*` variable behave exactly as in the official image, so the
