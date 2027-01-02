@@ -71,6 +71,16 @@ print("airflow", airflow.__version__)
 '
 in_image 'pip check'
 
+# CVE-2026-59243: the Azure OAuth login must check the ID token's signature
+# unless the config turns it off (see the Dockerfile).
+docker run --rm --entrypoint python "$IMG" -c '
+import inspect, sys
+from airflow.providers.fab.auth_manager.security_manager.override import FabAirflowSecurityManagerOverride as M
+src = inspect.getsource(M._decode_and_validate_azure_jwt)
+if "get(\"verify_signature\", True)" not in src:
+    sys.exit("Azure OAuth verify_signature no longer defaults to True")
+'
+
 # Derived images install against /opt/hardened-airflow/constraints.txt, so it
 # must pin every installed package at the version the image has.
 docker run --rm --entrypoint python "$IMG" -c '
