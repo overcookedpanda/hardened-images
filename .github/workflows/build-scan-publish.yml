@@ -464,11 +464,14 @@ jobs:
           else
             echo "Could not produce the JSON report; the full report is below." >> "$out"
           fi
+          txt_size=0
+          [[ -s trivy.txt ]] && txt_size=$(stat -c %s trivy.txt)
+          tables_size=$(stat -c %s "$out")
           {
             echo ""
-            if [[ ! -s trivy.txt ]]; then
+            if (( txt_size == 0 )); then
               echo "No vulnerabilities detected at any severity."
-            elif (( $(stat -c %s "$out") + $(stat -c %s trivy.txt) + 1024 <= BUDGET )); then
+            elif (( tables_size + txt_size + 1024 <= BUDGET )); then
               echo "<details><summary>Full report</summary>"
               echo ""
               echo '```'
@@ -476,7 +479,7 @@ jobs:
               echo '```'
               echo "</details>"
             else
-              echo "The full report ($(( $(stat -c %s trivy.txt) / 1024 )) KiB) is too big for the run summary; it is in the \`${ARTIFACT}\` artifact."
+              echo "The full report ($(( txt_size / 1024 )) KiB) is too big for the run summary; it is in the \`${ARTIFACT}\` artifact."
             fi
           } >> "$out"
           # Last resort, if the tables alone pass the budget: cut at a line end.
