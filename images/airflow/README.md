@@ -31,6 +31,7 @@ line; the full list is in each run's report). Tags: `sha-<12>`,
 | uv | uninstalled; pip is the installer, as Airflow falls back to it anyway |
 | Kubernetes provider | kept out, and the build fails if an extra pulls it in: while installed it adds roughly 90 MB to every Airflow process |
 | Python packages | `postgres` and `statsd` extras added (the slim image can't reach a Postgres metadata database), all pinned to Airflow's constraints, plus security pins for PyJWT, anyio and certifi above the constraints |
+| FAB provider | Azure AD OAuth login checks the ID token's signature by default (CVE-2026-59243), the fix from provider 3.7.3 applied to the 1.x provider; an explicit `verify_signature` in `webserver_config.py` still wins |
 | Constraints | `/opt/hardened-airflow/constraints.txt` pins what the image has, for derived images (see below) |
 | User | `airflow` (uid 50000, gid 0), as upstream; an arbitrary uid with gid 0 still works |
 | Gunicorn | `GUNICORN_CMD_ARGS="--no-control-socket --graceful-timeout 5"`: on SIGTERM, the webserver's workers get a 5 s grace period instead of 30 s, after which gunicorn kills any that hang and exits, so the webserver stops well inside `docker stop`'s 10 s. Set the variable yourself to change it |
@@ -189,4 +190,8 @@ them down on SIGTERM.
 - **Security pins (PyJWT, anyio, certifi)**: exact versions, so no update
   arrives on its own. Move a pin up when a newer release fixes something, and
   keep it at or above the floor named in the Dockerfile.
+- **FAB provider patch**: the Dockerfile changes one line of the provider's
+  Azure OAuth code and fails the build if that line moves. If a provider bump
+  breaks it, check whether the new release has the fix; if it does, drop the
+  patch, its smoke check and the CVE-2026-59243 entry in `.trivyignore`.
 - **Airflow 3**: a separate image. Dependabot ignores major bumps.

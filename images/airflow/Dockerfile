@@ -84,6 +84,21 @@ RUN pip install --no-cache-dir \
         "PyJWT==2.15.1" "anyio==4.16.0" "certifi==2026.11.20" && \
     pip check
 
+# CVE-2026-59243 (FAB provider, Azure AD OAuth): the FAB auth manager decodes
+# the Azure ID token without checking its signature unless the login config
+# sets verify_signature, so a forged token can log in as any user. The fix,
+# FAB provider 3.7.3, flips that default to True, but 3.x needs Airflow 3, so
+# this applies the same one-line change to the 1.x provider in the image. An
+# explicit verify_signature in webserver_config.py still wins either way.
+# The build fails if the line isn't there to change, so a provider bump can't
+# drop the fix silently. Trivy still matches the provider by version, hence
+# the entry in .trivyignore.
+RUN f="$(python -c 'from importlib.metadata import files; print(next(str(p.locate()) for p in files("apache-airflow-providers-fab") if str(p).endswith("security_manager/override.py")))')" && \
+    grep -q 'client_kwargs.get("verify_signature", False)' "$f" && \
+    sed -i 's/client_kwargs.get("verify_signature", False)/client_kwargs.get("verify_signature", True)/' "$f" && \
+    ! grep -q 'client_kwargs.get("verify_signature", False)' "$f" && \
+    python -m compileall -q "$f"
+
 # uv ships with the base only to speed up its own build; Airflow falls back to
 # pip and virtualenv without it. Uninstalled rather than deleted so no
 # dist-info is left for scanners, and its bundled CA store

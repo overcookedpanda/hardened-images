@@ -8,3 +8,12 @@
 # serialized DAG table or the DAGs folder, which only the operator should have.
 # Remove when the image moves to Airflow 3.
 CVE-2026-33264
+
+# apache-airflow-providers-fab 1.5.4: the Azure AD OAuth login skips the ID
+# token's signature check unless verify_signature is set, so a forged token
+# can log in as any user. Fixed upstream only in FAB provider 3.7.3, which
+# needs Airflow 3. The Dockerfile applies that fix (verify_signature defaults
+# to True) to the provider in the image and fails the build if it can't, but
+# Trivy matches by version. Accepted 2027-01-02. Remove when the image moves
+# to Airflow 3.
+CVE-2026-59243
